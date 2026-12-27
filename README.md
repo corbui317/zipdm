@@ -1,6 +1,6 @@
 # zipdm
 
-A free, open-source Windows download manager. Today it downloads a pasted HTTP or HTTPS link to your Downloads folder and shows its progress. The plan is in [issue #2](https://github.com/corbui317/zipdm/issues/2).
+A free, open-source Windows download manager. Today it downloads a pasted HTTP or HTTPS link to your Downloads folder, in 8 streams when the server allows it, and shows progress, speed and time left. The plan is in [issue #2](https://github.com/corbui317/zipdm/issues/2).
 
 ## Layout
 
