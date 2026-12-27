@@ -17,6 +17,8 @@ pub struct Reply {
     cut_after: Option<usize>,
     /// Stop halfway through the body until this is notified.
     hold: Option<Arc<Notify>>,
+    /// Close the connection without answering at all.
+    hang_up: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -38,6 +40,14 @@ impl Reply {
             framing: Framing::ContentLength,
             cut_after: None,
             hold: None,
+            hang_up: false,
+        }
+    }
+
+    pub fn hang_up() -> Reply {
+        Reply {
+            hang_up: true,
+            ..Reply::ok(Vec::new())
         }
     }
 
@@ -100,7 +110,9 @@ async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>) {
         .get(path)
         .cloned()
         .unwrap_or_else(|| Reply::status("404 Not Found", Vec::new()));
-    let _ = send(&mut socket, reply).await;
+    if !reply.hang_up {
+        let _ = send(&mut socket, reply).await;
+    }
 }
 
 async fn send(socket: &mut TcpStream, reply: Reply) -> std::io::Result<()> {

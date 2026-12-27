@@ -15,6 +15,8 @@ declare const __TAURI__: {
 const form = document.querySelector("form")!;
 const input = document.querySelector("input")!;
 const error = document.querySelector("#error")!;
+// Screen readers hear the outcome, not every progress tick.
+const announce = document.querySelector("#announce")!;
 const list = document.querySelector("ul")!;
 const rows = new Map<number, { name: HTMLElement; bar: HTMLProgressElement; status: HTMLElement }>();
 
@@ -46,6 +48,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   const { name, bar, status } = row(payload.id);
   if (payload.type === "started") {
     name.textContent = payload.name;
+    bar.setAttribute("aria-label", payload.name);
   } else if (payload.type === "progress") {
     const { downloaded, total } = payload;
     if (total) {
@@ -58,10 +61,12 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   } else if (payload.type === "finished") {
     bar.max = bar.value = 1;
     status.textContent = `Saved to ${payload.path}`;
+    announce.textContent = status.textContent;
   } else {
     bar.remove();
     status.className = "failed";
     status.textContent = `Failed: ${payload.message}`;
+    announce.textContent = `${name.textContent}: ${status.textContent}`;
   }
 });
 

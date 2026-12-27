@@ -46,7 +46,7 @@ impl Engine {
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(60))
             .build()
-            .expect("the HTTP client needs no outside input to start");
+            .expect("couldn't start the HTTP client");
         (
             Engine {
                 client,
@@ -95,8 +95,11 @@ async fn download(
             "Couldn't connect to the server.".to_string()
         } else if error.is_timeout() {
             "The server stopped responding.".to_string()
+        } else if error.is_redirect() {
+            "The link redirects too many times.".to_string()
         } else {
-            format!("The download couldn't start: {error}")
+            // Not the library's own text: it repeats the link, which can hold a private token.
+            "The server closed the connection without answering.".to_string()
         }
     })?;
     if response.status() != reqwest::StatusCode::OK {
@@ -104,6 +107,9 @@ async fn download(
     }
 
     let name = name::from_response(&response);
+    if is_compressed(&response, &name) {
+        return Err("The server sent a compressed copy instead of the file.".to_string());
+    }
     let total = response.content_length();
     let (file, temporary) = create_new(folder, &format!("{name}.zipdm-part"))
         .await
@@ -114,17 +120,25 @@ async fn download(
         total,
     });
 
-    let saved = async {
-        receive(response, file, id, total, events).await?;
-        take_final_name(&temporary, folder, &name)
-            .await
-            .map_err(save_error)
-    }
-    .await;
-    if saved.is_err() {
+    if let Err(message) = receive(response, file, id, total, events).await {
         let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(message);
     }
-    saved
+    // The data is complete from here on, so a failure keeps it.
+    take_final_name(&temporary, folder, &name).await.map_err(|error| {
+        format!(
+            "Downloaded, but couldn't rename it: {error}. The file is at {}.",
+            temporary.display()
+        )
+    })
+}
+
+/// True when the body is a packed form of the file that we didn't ask for.
+fn is_compressed(response: &reqwest::Response, name: &str) -> bool {
+    let encoding = response.headers().get(reqwest::header::CONTENT_ENCODING);
+    let packed = encoding.is_some_and(|e| !e.as_bytes().eq_ignore_ascii_case(b"identity"));
+    // Many servers label .gz files this way, and there the bytes are the file itself.
+    packed && !name.to_ascii_lowercase().ends_with("gz")
 }
 
 async fn receive(
@@ -142,12 +156,13 @@ async fn receive(
             total,
         });
     };
-    let mut reported = Instant::now();
+    let mut reported: Option<Instant> = None;
     while let Some(piece) = response.chunk().await.map_err(|_| LOST)? {
         file.write_all(&piece).await.map_err(save_error)?;
         downloaded += piece.len() as u64;
-        if reported.elapsed() >= Duration::from_millis(100) {
-            reported = Instant::now();
+        // The first piece reports at once, later ones at most ten times a second.
+        if reported.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            reported = Some(Instant::now());
             progress(downloaded);
         }
     }
@@ -155,6 +170,8 @@ async fn receive(
         return Err(LOST.to_string());
     }
     progress(downloaded);
+    // Tokio writes in the background, and `sync_all` alone would swallow the last write's error.
+    file.flush().await.map_err(save_error)?;
     // On disk before the file gets its real name, so a power cut can't leave a short "finished" file.
     file.sync_all().await.map_err(save_error)
 }
@@ -176,13 +193,31 @@ async fn create_new(folder: &Path, name: &str) -> std::io::Result<(File, PathBuf
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-/// Claims a free name first, so the rename can only replace our own empty placeholder.
+/// Renames without ever replacing a file. A hard link does that in one step: it fails if the name is taken.
 async fn take_final_name(temporary: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let (placeholder, path) = create_new(folder, name).await?;
-    drop(placeholder.into_std().await);
-    if let Err(error) = tokio::fs::rename(temporary, &path).await {
-        let _ = tokio::fs::remove_file(&path).await;
-        return Err(error);
+    for candidate in name::candidates(name) {
+        let path = folder.join(candidate);
+        match tokio::fs::hard_link(temporary, &path).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(temporary).await;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // shortcut: FAT32 and exFAT have no hard links, so claim the name and rename over it. A crash
+            // between the two leaves an empty file; a no-replace rename would need Windows-only code.
+            Err(_) => match OpenOptions::new().write(true).create_new(true).open(&path).await {
+                Ok(placeholder) => {
+                    drop(placeholder.into_std().await);
+                    if let Err(error) = tokio::fs::rename(temporary, &path).await {
+                        let _ = tokio::fs::remove_file(&path).await;
+                        return Err(error);
+                    }
+                    return Ok(path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            },
+        }
     }
-    Ok(path)
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }

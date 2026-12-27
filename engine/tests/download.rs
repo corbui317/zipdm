@@ -3,6 +3,7 @@ mod server;
 use server::{Reply, Server};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 use zipdm_engine::{Engine, Event};
 
@@ -40,16 +41,20 @@ fn content(len: usize) -> Vec<u8> {
         .collect()
 }
 
+async fn next(events: &mut UnboundedReceiver<Event>) -> Event {
+    tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        .await
+        .expect("engine went quiet")
+        .expect("engine dropped its events")
+}
+
 /// Downloads one link and returns every event up to the last one.
 async fn download(url: &str, folder: &Path) -> Vec<Event> {
     let (engine, mut events) = Engine::new();
     engine.add(url, folder.to_path_buf()).unwrap();
     let mut seen = Vec::new();
     loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-            .await
-            .expect("engine went quiet")
-            .expect("engine dropped its events");
+        let event = next(&mut events).await;
         let done = matches!(event, Event::Finished { .. } | Event::Failed { .. });
         seen.push(event);
         if done {
@@ -112,7 +117,7 @@ async fn progress_reaches_the_full_size() {
 }
 
 #[tokio::test]
-async fn partial_data_stays_under_a_temporary_name_until_complete() {
+async fn progress_is_reported_while_partial_data_stays_under_a_temporary_name() {
     let release = Arc::new(Notify::new());
     let server = Server::start(vec![(
         "/movie.mp4",
@@ -123,11 +128,27 @@ async fn partial_data_stays_under_a_temporary_name_until_complete() {
     let (engine, mut events) = Engine::new();
     engine.add(&server.url("/movie.mp4"), folder.0.clone()).unwrap();
 
-    assert!(matches!(events.recv().await, Some(Event::Started { .. })));
+    assert!(matches!(next(&mut events).await, Event::Started { .. }));
+    match next(&mut events).await {
+        Event::Progress {
+            downloaded,
+            total: Some(100_000),
+            ..
+        } => {
+            assert!(downloaded > 0 && downloaded < 100_000, "{downloaded}")
+        }
+        other => panic!("expected partial progress, got {other:?}"),
+    }
     assert_eq!(folder.names(), ["movie.mp4.zipdm-part"]);
 
     release.notify_one();
-    while !matches!(events.recv().await, Some(Event::Finished { .. })) {}
+    loop {
+        match next(&mut events).await {
+            Event::Finished { .. } => break,
+            Event::Progress { .. } => {}
+            other => panic!("expected Finished, got {other:?}"),
+        }
+    }
     assert_eq!(folder.names(), ["movie.mp4"]);
 }
 
@@ -139,7 +160,13 @@ async fn the_server_can_name_the_file_but_not_choose_where_it_goes() {
         (r#"attachment; filename="C:\Windows\evil.dll""#, "evil.dll"),
         (r#"attachment; filename="a<b>:c?.txt. ""#, "a_b__c_.txt"),
         (r#"attachment; filename="con.txt""#, "_con.txt"),
-        (r#"attachment; filename="..""#, "download"),
+        (r#"attachment; filename="..""#, "get"),
+        (r#"attachment; filename="""#, "get"),
+        // Direction overrides would make "fdp.exe" read as "exe.pdf".
+        (
+            "attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe",
+            "invoice_fdp.exe",
+        ),
         ("attachment; filename=plain.zip; size=4", "plain.zip"),
         (
             r#"attachment; filename="x.txt"; filename*=UTF-8''%E2%82%AC%20rates.txt"#,
@@ -307,4 +334,60 @@ async fn only_http_and_https_links_are_accepted() {
         let error = engine.add(link, std::env::temp_dir()).unwrap_err();
         assert_eq!(error, "That isn't an HTTP or HTTPS link.", "{link}");
     }
+}
+
+#[tokio::test]
+async fn a_shortened_name_never_ends_in_a_dot_or_space() {
+    let header = format!(
+        "Content-Disposition: attachment; filename={} {}",
+        "a".repeat(199),
+        "b".repeat(50)
+    );
+    let server = Server::start(vec![("/get", Reply::ok(content(10)).header(&header))]).await;
+    let folder = Folder::new("shortened");
+
+    let events = download(&server.url("/get"), &folder.0).await;
+
+    assert_eq!(finished_path(&events), folder.0.join("a".repeat(199)));
+}
+
+#[tokio::test]
+async fn a_server_that_hangs_up_is_explained_without_repeating_the_link() {
+    let server = Server::start(vec![("/x?token=secret", Reply::hang_up())]).await;
+    let folder = Folder::new("hang-up");
+
+    let events = download(&server.url("/x?token=secret"), &folder.0).await;
+
+    assert_eq!(
+        failure(&events),
+        "The server closed the connection without answering."
+    );
+}
+
+#[tokio::test]
+async fn a_compressed_copy_is_not_saved_as_the_file() {
+    let reply = Reply::ok(content(100)).header("Content-Encoding: gzip");
+    let server = Server::start(vec![("/report.pdf", reply.clone()), ("/src.tar.gz", reply)]).await;
+    let folder = Folder::new("compressed");
+
+    let events = download(&server.url("/report.pdf"), &folder.0).await;
+    assert_eq!(
+        failure(&events),
+        "The server sent a compressed copy instead of the file."
+    );
+    assert_eq!(folder.names(), Vec::<String>::new());
+
+    // Many servers label .gz files this way; the bytes are the file itself.
+    let events = download(&server.url("/src.tar.gz"), &folder.0).await;
+    assert_eq!(std::fs::read(finished_path(&events)).unwrap(), content(100));
+}
+
+#[tokio::test]
+async fn an_https_link_is_accepted() {
+    let folder = Folder::new("https");
+
+    // Nothing listens here: getting as far as connecting shows HTTPS is wired up.
+    let events = download("https://127.0.0.1:1/file", &folder.0).await;
+
+    assert_eq!(failure(&events), "Couldn't connect to the server.");
 }

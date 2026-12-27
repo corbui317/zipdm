@@ -6,6 +6,7 @@ pub fn from_response(response: &reqwest::Response) -> String {
         .headers()
         .get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|value| from_header(&String::from_utf8_lossy(value.as_bytes())))
+        .filter(|name| !matches!(name.trim(), "" | "." | ".."))
         .unwrap_or_else(|| {
             let last = response.url().path_segments().and_then(|mut s| s.next_back());
             decode(last.unwrap_or_default())
@@ -32,7 +33,7 @@ fn from_header(header: &str) -> Option<String> {
         };
         let value = value.trim().trim_matches('"');
         match key.trim().to_ascii_lowercase().as_str() {
-            // RFC 6266: the encoded form wins. Only UTF-8 is read; others fall back.
+            // RFC 6266: the encoded form wins. shortcut: only UTF-8 is read, add other charsets if a real server needs one.
             "filename*" => {
                 if let Some((charset, rest)) = value.split_once('\'') {
                     if charset.eq_ignore_ascii_case("utf-8") {
@@ -53,7 +54,7 @@ fn make_safe(suggested: &str) -> String {
     let cleaned: String = last
         .chars()
         .map(|c| {
-            if c.is_control() || "<>:\"|?*".contains(c) {
+            if c.is_control() || is_direction_mark(c) || "<>:\"|?*".contains(c) {
                 '_'
             } else {
                 c
@@ -97,9 +98,16 @@ fn make_safe(suggested: &str) -> String {
         while !stem.is_char_boundary(end) {
             end -= 1;
         }
-        name = format!("{}{extension}", &stem[..end]);
+        name = format!("{}{extension}", &stem[..end])
+            .trim_end_matches(['.', ' '])
+            .to_string();
     }
     name
+}
+
+/// Invisible characters that reorder text, used to disguise a file's real extension.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Splits "a.tar.gz" into "a.tar" and ".gz". A leading dot is part of the name.
@@ -113,5 +121,6 @@ fn split_extension(name: &str) -> (&str, &str) {
 /// "file.zip", "file (1).zip", "file (2).zip", ...
 pub fn candidates(name: &str) -> impl Iterator<Item = String> + '_ {
     let (stem, extension) = split_extension(name);
+    // shortcut: gives up after 10,000 copies of one name; no one has that many.
     std::iter::once(name.to_string()).chain((1..10_000).map(move |n| format!("{stem} ({n}){extension}")))
 }
