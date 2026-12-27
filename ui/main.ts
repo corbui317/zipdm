@@ -3,7 +3,7 @@
 type Download = { id: number } & (
   | { type: "started"; name: string; total: number | null }
   | { type: "progress"; downloaded: number; total: number | null }
-  | { type: "finished"; path: string }
+  | { type: "finished"; path: string; marked: boolean }
   | { type: "failed"; message: string }
 );
 
@@ -60,10 +60,12 @@ function checksumForm(file: string, path: string) {
   pasted.addEventListener("input", () => (result.textContent = ""));
   check.addEventListener("submit", async (event) => {
     event.preventDefault();
+    // Read-only, not disabled: disabling the focused control would drop keyboard focus.
+    if (pasted.readOnly) return;
     const checksum = pasted.value;
     result.className = "";
     result.textContent = "Checking…";
-    button.disabled = pasted.disabled = true;
+    pasted.readOnly = true;
     try {
       const match = await __TAURI__.core.invoke<boolean>("verify", { path, checksum });
       result.className = match ? "matched" : "failed";
@@ -74,7 +76,7 @@ function checksumForm(file: string, path: string) {
       result.className = "failed";
       result.textContent = String(refused);
     }
-    button.disabled = pasted.disabled = false;
+    pasted.readOnly = false;
     announce.textContent = `${file}: ${result.textContent}`;
   });
   return wrapper;
@@ -97,6 +99,9 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   } else if (payload.type === "finished") {
     bar.max = bar.value = 1;
     status.textContent = `Saved to ${payload.path}`;
+    if (!payload.marked) {
+      status.textContent += ". Windows won't warn before opening it: it couldn't be marked as from the internet.";
+    }
     announce.textContent = status.textContent;
     status.after(checksumForm(name.textContent ?? "", payload.path));
   } else {

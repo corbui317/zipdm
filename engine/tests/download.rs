@@ -439,6 +439,19 @@ async fn a_mismatch_is_reported_and_the_file_is_kept() {
 }
 
 #[tokio::test]
+async fn an_ambiguous_paste_is_refused_rather_than_called_a_mismatch() {
+    let path = std::path::Path::new("unused");
+    let list = format!("{}  a.iso\n{}  b.iso", "0".repeat(64), "1".repeat(64));
+    for (pasted, expected) in [
+        (list, "Paste only"),
+        (format!("SHA3-256: {}", "0".repeat(64)), "SHA-3 and BLAKE"),
+    ] {
+        let error = zipdm_engine::verify(path, &pasted).await.unwrap_err();
+        assert!(error.starts_with(expected), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn text_that_isnt_a_checksum_and_a_missing_file_are_explained() {
     let folder = Folder::new("not-a-checksum");
     let path = folder.0.join("gone");

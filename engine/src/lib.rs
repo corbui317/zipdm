@@ -28,6 +28,8 @@ pub enum Event {
     Finished {
         id: u64,
         path: PathBuf,
+        /// False when the file couldn't be marked as from the internet, so Windows won't warn.
+        marked: bool,
     },
     Failed {
         id: u64,
@@ -71,7 +73,7 @@ impl Engine {
         let (client, events) = (self.client.clone(), self.events.clone());
         tokio::spawn(async move {
             let last = match download(&client, url, &folder, id, &events).await {
-                Ok(path) => Event::Finished { id, path },
+                Ok((path, marked)) => Event::Finished { id, path, marked },
                 Err(message) => Event::Failed { id, message },
             };
             let _ = events.send(last);
@@ -88,7 +90,7 @@ async fn download(
     folder: &Path,
     id: u64,
     events: &mpsc::UnboundedSender<Event>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
     // Ask for the file's own bytes, not a compressed form of them.
     let request = client
         .get(url)
@@ -129,13 +131,16 @@ async fn download(
     }
     // The data is complete from here on, so a failure keeps it.
     // Marked before it gets its real name, so it never appears under that name unmarked.
-    mark_from_internet(&temporary).await;
-    take_final_name(&temporary, folder, &name).await.map_err(|error| {
-        format!(
-            "Downloaded, but couldn't rename it: {error}. The file is at {}.",
-            temporary.display()
-        )
-    })
+    let marked = mark_from_internet(&temporary).await.is_ok();
+    let path = take_final_name(&temporary, folder, &name)
+        .await
+        .map_err(|error| {
+            format!(
+                "Downloaded, but couldn't rename it: {error}. The file is at {}.",
+                temporary.display()
+            )
+        })?;
+    Ok((path, marked))
 }
 
 /// True when the body is a packed form of the file that we didn't ask for.
@@ -182,16 +187,21 @@ async fn receive(
 }
 
 /// Marks the file the way browsers do, so that Windows gives its usual warnings before running it.
+/// Fails on FAT32 and exFAT, which can't hold the mark.
 #[cfg(windows)]
-async fn mark_from_internet(path: &Path) {
+async fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
-    // Errors are ignored: FAT32 and exFAT can't hold the mark, and browsers save the file there anyway.
-    let _ = tokio::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n").await;
+    let mut stream = File::create(stream).await?;
+    stream.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n").await?;
+    stream.flush().await?;
+    stream.sync_all().await
 }
 
 #[cfg(not(windows))]
-async fn mark_from_internet(_path: &Path) {}
+async fn mark_from_internet(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 fn save_error(error: std::io::Error) -> String {
     format!("Couldn't save the file: {error}.")

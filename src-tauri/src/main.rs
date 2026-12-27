@@ -14,6 +14,7 @@ async fn add(link: String, app: AppHandle, engine: State<'_, Engine>) -> Result<
     engine.add(&link, folder)
 }
 
+// shortcut: trusts the path from our own page; look it up by download id once the engine keeps a list.
 #[tauri::command]
 async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
     zipdm_engine::verify(&path, &checksum).await
