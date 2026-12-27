@@ -3,7 +3,8 @@
 mod name;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -36,6 +37,7 @@ pub struct Engine {
     client: reqwest::Client,
     events: mpsc::UnboundedSender<Event>,
     next_id: AtomicU64,
+    running: Arc<AtomicUsize>,
 }
 
 impl Engine {
@@ -52,9 +54,15 @@ impl Engine {
                 client,
                 events,
                 next_id: AtomicU64::new(1),
+                running: Arc::default(),
             },
             receiver,
         )
+    }
+
+    /// How many downloads have neither finished nor failed.
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
     }
 
     /// Starts downloading `link` into `folder`. Must be called inside a Tokio runtime.
@@ -66,11 +74,15 @@ impl Engine {
             .ok_or("That isn't an HTTP or HTTPS link.")?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (client, events) = (self.client.clone(), self.events.clone());
+        let running = self.running.clone();
+        running.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let last = match download(&client, url, &folder, id, &events).await {
                 Ok(path) => Event::Finished { id, path },
                 Err(message) => Event::Failed { id, message },
             };
+            // Before the event, so whoever hears it already sees the lower count.
+            running.fetch_sub(1, Ordering::SeqCst);
             let _ = events.send(last);
         });
         Ok(id)

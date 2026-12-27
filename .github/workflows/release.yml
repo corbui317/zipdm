@@ -1,0 +1,42 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal
+      - run: npm ci
+      - name: Build the signed installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          if (-not $config.plugins.updater.pubkey) { throw "No updater public key in tauri.conf.json. See README." }
+          # The tag is the version, so there is no number to bump by hand.
+          @{ version = $env:GITHUB_REF_NAME.Substring(1); bundle = @{ createUpdaterArtifacts = $true } } |
+            ConvertTo-Json | Set-Content release.json
+          npm run tauri build -- --config release.json
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = Get-Item target/release/bundle/nsis/*-setup.exe
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$($setup.Name)"
+          @{
+            version = $env:GITHUB_REF_NAME.Substring(1)
+            platforms = @{ "windows-x86_64" = @{ url = $url; signature = (Get-Content "$setup.sig" -Raw).Trim() } }
+          } | ConvertTo-Json -Depth 4 | Set-Content latest.json
+          gh release create $env:GITHUB_REF_NAME $setup.FullName latest.json --verify-tag --generate-notes
+          if ($LASTEXITCODE) { throw "Couldn't publish the release." }

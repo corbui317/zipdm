@@ -391,3 +391,20 @@ async fn an_https_link_is_accepted() {
 
     assert_eq!(failure(&events), "Couldn't connect to the server.");
 }
+
+#[tokio::test]
+async fn counts_a_download_as_running_until_it_ends() {
+    let release = Arc::new(Notify::new());
+    let reply = Reply::ok(content(1000)).hold_halfway(release.clone());
+    let server = Server::start(vec![("/file", reply)]).await;
+    let folder = Folder::new("running");
+    let (engine, mut events) = Engine::new();
+    assert_eq!(engine.running(), 0);
+
+    engine.add(&server.url("/file"), folder.0.clone()).unwrap();
+    assert_eq!(engine.running(), 1);
+
+    release.notify_one();
+    while !matches!(next(&mut events).await, Event::Finished { .. }) {}
+    assert_eq!(engine.running(), 0);
+}

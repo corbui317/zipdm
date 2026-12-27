@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::{Update, UpdaterExt};
 use zipdm_engine::Engine;
 
 #[tauri::command]
@@ -13,11 +14,43 @@ async fn add(link: String, app: AppHandle, engine: State<'_, Engine>) -> Result<
     engine.add(&link, folder)
 }
 
+async fn find_update(app: &AppHandle) -> Result<Option<Update>, String> {
+    let updater = app.updater().map_err(update_error)?;
+    updater.check().await.map_err(update_error)
+}
+
+fn update_error(error: tauri_plugin_updater::Error) -> String {
+    format!("Couldn't update: {error}.")
+}
+
+/// The version on offer, if it's newer than this one.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    Ok(find_update(&app).await?.map(|update| update.version))
+}
+
+/// Downloads the update, checks its signature, then closes zipdm to install it.
+#[tauri::command]
+async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(), String> {
+    // shortcut: downloads can't resume yet, so an update waits for them. Drop this once they can.
+    let idle = || match engine.running() {
+        0 => Ok(()),
+        _ => Err("Downloads are still running. Update when they finish."),
+    };
+    idle()?;
+    let update = find_update(&app).await?.ok_or("There's no update to install.")?;
+    let installer = update.download(|_, _| {}, || {}).await.map_err(update_error)?;
+    // One may have started while the update was downloading.
+    idle()?;
+    update.install(installer).map_err(update_error)
+}
+
 fn main() {
     let (engine, mut events) = Engine::new();
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(engine)
-        .invoke_handler(tauri::generate_handler![add])
+        .invoke_handler(tauri::generate_handler![add, check_update, install_update])
         .setup(move |app| {
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
