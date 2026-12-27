@@ -1,0 +1,10 @@
+:root { font: 14px system-ui, sans-serif; }
+body { margin: 16px; }
+form { display: flex; gap: 8px; }
+input { flex: 1; min-width: 0; font: inherit; padding: 6px 8px; }
+button { font: inherit; padding: 6px 16px; }
+ul { list-style: none; padding: 0; }
+li { padding: 10px 0; border-bottom: 1px solid #8884; overflow-wrap: anywhere; }
+progress { width: 100%; }
+#error:empty { display: none; }
+#error, .failed { color: #c0392b; }
