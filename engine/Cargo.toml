@@ -1,0 +1,15 @@
+[package]
+name = "zipdm-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+# HTTP/1.1 only on purpose: later tickets need one connection per stream.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+tokio = { version = "1", features = ["rt", "sync", "fs", "io-util", "time"] }
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
