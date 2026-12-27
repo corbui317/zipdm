@@ -1,6 +1,7 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
 use zipdm_engine::Engine;
 
@@ -13,11 +14,16 @@ async fn add(link: String, app: AppHandle, engine: State<'_, Engine>) -> Result<
     engine.add(&link, folder)
 }
 
+#[tauri::command]
+async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
+    zipdm_engine::verify(&path, &checksum).await
+}
+
 fn main() {
     let (engine, mut events) = Engine::new();
     tauri::Builder::default()
         .manage(engine)
-        .invoke_handler(tauri::generate_handler![add])
+        .invoke_handler(tauri::generate_handler![add, verify])
         .setup(move |app| {
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {

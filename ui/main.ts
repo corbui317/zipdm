@@ -44,6 +44,42 @@ function size(bytes: number) {
   return `${unit ? bytes.toFixed(1) : bytes} ${units[unit]}`;
 }
 
+function checksumForm(file: string, path: string) {
+  const check = document.createElement("form");
+  const pasted = document.createElement("input");
+  const button = document.createElement("button");
+  const result = document.createElement("div");
+  pasted.placeholder = "Paste a checksum to verify";
+  pasted.setAttribute("aria-label", `Checksum for ${file}`);
+  pasted.autocomplete = "off";
+  button.textContent = "Verify";
+  check.append(pasted, button);
+  const wrapper = document.createElement("div");
+  wrapper.append(check, result);
+  // An old verdict mustn't sit next to newly pasted text.
+  pasted.addEventListener("input", () => (result.textContent = ""));
+  check.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const checksum = pasted.value;
+    result.className = "";
+    result.textContent = "Checking…";
+    button.disabled = pasted.disabled = true;
+    try {
+      const match = await __TAURI__.core.invoke<boolean>("verify", { path, checksum });
+      result.className = match ? "matched" : "failed";
+      result.textContent = match
+        ? "✓ Checksum matches."
+        : "✗ Checksum does not match. The file is damaged or not the one expected. It has not been deleted.";
+    } catch (refused) {
+      result.className = "failed";
+      result.textContent = String(refused);
+    }
+    button.disabled = pasted.disabled = false;
+    announce.textContent = `${file}: ${result.textContent}`;
+  });
+  return wrapper;
+}
+
 await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   const { name, bar, status } = row(payload.id);
   if (payload.type === "started") {
@@ -62,6 +98,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     bar.max = bar.value = 1;
     status.textContent = `Saved to ${payload.path}`;
     announce.textContent = status.textContent;
+    status.after(checksumForm(name.textContent ?? "", payload.path));
   } else {
     bar.remove();
     status.className = "failed";

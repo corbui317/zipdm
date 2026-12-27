@@ -391,3 +391,62 @@ async fn an_https_link_is_accepted() {
 
     assert_eq!(failure(&events), "Couldn't connect to the server.");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_finished_file_is_marked_as_from_the_internet() {
+    let server = Server::start(vec![("/setup.exe", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("marked");
+
+    let events = download(&server.url("/setup.exe"), &folder.0).await;
+
+    let mut mark = finished_path(&events).as_os_str().to_owned();
+    mark.push(":Zone.Identifier");
+    assert_eq!(
+        std::fs::read_to_string(mark).unwrap(),
+        "[ZoneTransfer]\r\nZoneId=3\r\n"
+    );
+}
+
+#[tokio::test]
+async fn a_pasted_checksum_is_compared_with_the_file() {
+    let folder = Folder::new("checksum");
+    let path = folder.0.join("abc.txt");
+    std::fs::write(&path, "abc").unwrap();
+
+    // The published digests of "abc", as download pages and tools print them.
+    for pasted in [
+        "900150983cd24fb0d6963f7d28e17f72",
+        "  A9993E364706816ABA3E25717850C26C9CD0D89D\n",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  abc.txt",
+        "SHA256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha512:ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    ] {
+        assert_eq!(zipdm_engine::verify(&path, pasted).await, Ok(true), "{pasted}");
+    }
+}
+
+#[tokio::test]
+async fn a_mismatch_is_reported_and_the_file_is_kept() {
+    let folder = Folder::new("mismatch");
+    let path = folder.0.join("abc.txt");
+    std::fs::write(&path, "abd").unwrap();
+
+    let result = zipdm_engine::verify(&path, "900150983cd24fb0d6963f7d28e17f72").await;
+
+    assert_eq!(result, Ok(false));
+    assert_eq!(std::fs::read(&path).unwrap(), b"abd");
+}
+
+#[tokio::test]
+async fn text_that_isnt_a_checksum_and_a_missing_file_are_explained() {
+    let folder = Folder::new("not-a-checksum");
+    let path = folder.0.join("gone");
+
+    for pasted in ["", "hello", "abc123", &"g".repeat(64)] {
+        let error = zipdm_engine::verify(&path, pasted).await.unwrap_err();
+        assert!(error.starts_with("That isn't an MD5"), "{error}");
+    }
+    let error = zipdm_engine::verify(&path, &"0".repeat(64)).await.unwrap_err();
+    assert!(error.starts_with("Couldn't read the file:"), "{error}");
+}

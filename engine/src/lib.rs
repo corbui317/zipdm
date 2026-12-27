@@ -1,6 +1,9 @@
 //! All download logic. Knows nothing about the interface: commands go in, events come out.
 
+mod checksum;
 mod name;
+
+pub use checksum::verify;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,6 +128,8 @@ async fn download(
         return Err(message);
     }
     // The data is complete from here on, so a failure keeps it.
+    // Marked before it gets its real name, so it never appears under that name unmarked.
+    mark_from_internet(&temporary).await;
     take_final_name(&temporary, folder, &name).await.map_err(|error| {
         format!(
             "Downloaded, but couldn't rename it: {error}. The file is at {}.",
@@ -175,6 +180,18 @@ async fn receive(
     // On disk before the file gets its real name, so a power cut can't leave a short "finished" file.
     file.sync_all().await.map_err(save_error)
 }
+
+/// Marks the file the way browsers do, so that Windows gives its usual warnings before running it.
+#[cfg(windows)]
+async fn mark_from_internet(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    // Errors are ignored: FAT32 and exFAT can't hold the mark, and browsers save the file there anyway.
+    let _ = tokio::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n").await;
+}
+
+#[cfg(not(windows))]
+async fn mark_from_internet(_path: &Path) {}
 
 fn save_error(error: std::io::Error) -> String {
     format!("Couldn't save the file: {error}.")
