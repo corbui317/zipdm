@@ -35,6 +35,10 @@ pub enum Parts {
     WrongRange,
     /// Answers 206 with the right range of a newer version of the file.
     Changed,
+    /// Never answers them.
+    Queued,
+    /// Answers 400 to any request with a range, the first one included.
+    Rejected,
 }
 
 #[derive(Clone, PartialEq)]
@@ -152,6 +156,9 @@ async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>, range
     if let Some(parts) = reply.parts {
         reply = part(reply, parts, &range);
     }
+    if reply.parts == Some(Parts::Queued) && !(range.is_empty() || range.starts_with("bytes=0-")) {
+        std::future::pending::<()>().await;
+    }
     if !reply.hang_up {
         let _ = send(&mut socket, reply).await;
     }
@@ -159,9 +166,13 @@ async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>, range
 
 /// Turns a whole-file reply into the answer to `range`.
 fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
+    reply.parts = Some(parts);
     let Some((from, to)) = range.strip_prefix("bytes=").and_then(|r| r.split_once('-')) else {
         return reply;
     };
+    if parts == Parts::Rejected {
+        return Reply::status("400 Bad Request", Vec::new());
+    }
     let total = reply.body.len();
     let from: usize = from.parse().unwrap();
     let to: usize = to.parse().unwrap_or(total.saturating_sub(1));
@@ -174,7 +185,7 @@ fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
                 version = 2;
                 reply.body.iter_mut().for_each(|b| *b = !*b);
             }
-            Parts::Honest | Parts::WrongRange => {}
+            Parts::Honest | Parts::WrongRange | Parts::Queued | Parts::Rejected => {}
         }
     }
     if from >= total {

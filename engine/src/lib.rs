@@ -2,6 +2,7 @@
 
 mod name;
 
+use bytes::Bytes;
 use reqwest::{header, Response, StatusCode};
 
 use std::collections::VecDeque;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -107,13 +108,12 @@ async fn download(
     // Asking for "everything from 0" shows whether the server can send parts, without a second request.
     let mut response = get(client, url.clone(), Some("bytes=0-".to_string())).await?;
     let ranged = whole_range(&response);
-    // Some servers can't answer that, for an empty file among other things. Ask plainly instead.
-    let unusable = [StatusCode::PARTIAL_CONTENT, StatusCode::RANGE_NOT_SATISFIABLE];
-    if ranged.is_none() && unusable.contains(&response.status()) {
-        response = get(client, url, None).await?;
-    }
+    // Some servers can't answer that, or refuse it, or the file is empty. Ask plainly instead.
     if ranged.is_none() && response.status() != StatusCode::OK {
-        return Err(format!("The server answered {}.", response.status()));
+        response = get(client, url, None).await?;
+        if response.status() != StatusCode::OK {
+            return Err(format!("The server answered {}.", response.status()));
+        }
     }
 
     let name = name::from_response(&response);
@@ -130,7 +130,16 @@ async fn download(
         total,
     });
 
-    let fetched = fetch(client, response, ranged, streams, file, &temporary, id, events).await;
+    let streams = ranged.map_or(1, |size| size.min(streams as u64).max(1));
+    let report = |downloaded, speed| {
+        let _ = events.send(Event::Progress {
+            id,
+            downloaded,
+            total,
+            speed,
+        });
+    };
+    let fetched = fetch(client, response, total, streams, file, &temporary, report).await;
     if let Err(message) = fetched {
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(message);
@@ -185,87 +194,114 @@ fn whole_range(response: &Response) -> Option<u64> {
         .map(|(_, _, total)| total)
 }
 
-/// Writes the file, in several streams when the server allows it, and reports progress.
-#[allow(clippy::too_many_arguments)]
+/// Writes the file, in `streams` parts when the server sends every one of them, and reports progress.
+/// shortcut: a stream that drops fails the whole download; the retry ticket should refetch just its part.
 async fn fetch(
     client: &reqwest::Client,
     first: Response,
-    ranged: Option<u64>,
-    streams: usize,
+    total: Option<u64>,
+    streams: u64,
     file: File,
     temporary: &Path,
-    id: u64,
-    events: &mpsc::UnboundedSender<Event>,
+    report: impl Fn(u64, u64),
 ) -> Result<(), String> {
-    let total = ranged.or(first.content_length());
-    let mut first_length = total;
-    let mut others = Vec::new();
-    if let Some(total) = ranged {
-        let count = (streams as u64).min(total);
-        if count > 1 {
-            let start = |i: u64| total / count * i + i.min(total % count);
-            let spans = (1..count).map(|i| (start(i), start(i + 1)));
-            if let Some(parts) = open_parts(client, &first, spans, total).await {
-                first_length = Some(start(1));
-                others = parts;
-            }
-        }
-        // The full size up front, so a full disk is noticed now and every stream has its place.
-        if !others.is_empty() {
-            file.set_len(total).await.map_err(save_error)?;
-        }
-    }
-
     let downloaded = Arc::new(AtomicU64::new(0));
     let mut writers = JoinSet::new();
-    for (start, end, response) in others {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(temporary)
-            .await
-            .map_err(save_error)?;
-        file.seek(SeekFrom::Start(start)).await.map_err(save_error)?;
-        writers.spawn(receive(response, file, Some(end - start), downloaded.clone()));
+    // How much more the first stream writes once it reaches the second part: nothing, or all the rest.
+    let (decide, rest) = oneshot::channel();
+    let mut decide = Some(decide);
+    let size = total.unwrap_or(0);
+    let start = |i: u64| size / streams * i + i.min(size % streams);
+    let first_length = if streams > 1 { Some(start(1)) } else { total };
+    if streams > 1 {
+        make_sparse(&file);
     }
-    writers.spawn(receive(first, file, first_length, downloaded.clone()));
+    let spans = (1..streams).map(|i| (start(i), start(i + 1)));
+    let opening = open_parts(client, first.url().clone(), version(&first), spans, size);
+    tokio::pin!(opening);
+    let rest = (streams > 1).then_some(rest);
+    writers.spawn(receive(first, file, first_length, rest, downloaded.clone()));
 
-    let progress = |speed| {
-        let _ = events.send(Event::Progress {
-            id,
-            downloaded: downloaded.load(Ordering::Relaxed),
-            total,
-            speed,
-        });
-    };
     // Bytes on hand at recent moments; the oldest is what speed is measured from.
     let mut samples = VecDeque::from([(Instant::now(), 0)]);
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let period = Duration::from_millis(200);
+    let mut tick = tokio::time::interval_at(Instant::now() + period, period);
     let mut finished = Vec::new();
     loop {
         tokio::select! {
+            parts = &mut opening, if streams > 1 && decide.is_some() => {
+                let more = match parts {
+                    Some(parts) => {
+                        for (from, to, response) in parts {
+                            let mut file = OpenOptions::new()
+                                .write(true)
+                                .open(temporary)
+                                .await
+                                .map_err(save_error)?;
+                            file.seek(SeekFrom::Start(from)).await.map_err(save_error)?;
+                            let length = Some(to - from);
+                            writers.spawn(receive(response, file, length, None, downloaded.clone()));
+                        }
+                        0
+                    }
+                    None => size - start(1),
+                };
+                if let Some(decide) = decide.take() {
+                    let _ = decide.send(more);
+                }
+            }
             done = writers.join_next() => match done {
                 None => break,
                 Some(Ok(Ok(file))) => finished.push(file),
                 Some(failed) => {
                     writers.shutdown().await;
-                    return Err(failed.unwrap_or_else(|_| Err(LOST.to_string())).err().unwrap_or_default());
+                    return match failed {
+                        Ok(Err(message)) => Err(message),
+                        _ => Err("The download stopped unexpectedly.".to_string()),
+                    };
                 }
             },
             _ = tick.tick() => {
                 let now = downloaded.load(Ordering::Relaxed);
                 if now > 0 {
-                    progress(speed(&mut samples, now));
+                    report(now, speed(&mut samples, now));
                 }
             }
         }
     }
-    progress(speed(&mut samples, downloaded.load(Ordering::Relaxed)));
+    let now = downloaded.load(Ordering::Relaxed);
+    report(now, speed(&mut samples, now));
     // On disk before the file gets its real name, so a power cut can't leave a short "finished" file.
     match finished.first() {
         Some(file) => file.sync_all().await.map_err(save_error),
         None => Ok(()),
     }
 }
+
+/// NTFS zero-fills everything before a far write unless the file is sparse, stalling streams on big files.
+/// shortcut: FAT32 and exFAT have no sparse files and still pay that cost.
+#[cfg(windows)]
+fn make_sparse(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+    let mut returned = 0;
+    // SAFETY: the handle stays open for the call, and this control code takes no buffers.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+#[cfg(not(windows))]
+fn make_sparse(_: &File) {}
 
 /// Bytes a second since the oldest sample of the last two seconds.
 fn speed(samples: &mut VecDeque<(Instant, u64)>, downloaded: u64) -> u64 {
@@ -278,34 +314,38 @@ fn speed(samples: &mut VecDeque<(Instant, u64)>, downloaded: u64) -> u64 {
     ((downloaded - before) as f64 / (now - then).as_secs_f64().max(0.001)) as u64
 }
 
-/// Asks for every span at once. `None` unless the server sends each one exactly, from the same file.
+/// What a server says about which version of a file it sent.
+fn version(response: &Response) -> [Option<header::HeaderValue>; 3] {
+    [header::ETAG, header::LAST_MODIFIED, header::CONTENT_ENCODING]
+        .map(|name| response.headers().get(name).cloned())
+}
+
+/// Asks for every span at once. `None` unless the server sends each one exactly, with the same size,
+/// date and tag as the first response (a server that sends no date or tag is compared on size alone).
 /// shortcut: one refusal means one stream; keep the accepted ones when strict servers prove common.
 async fn open_parts(
     client: &reqwest::Client,
-    first: &Response,
+    url: reqwest::Url,
+    expected: [Option<header::HeaderValue>; 3],
     spans: impl Iterator<Item = (u64, u64)>,
     total: u64,
 ) -> Option<Vec<(u64, u64, Response)>> {
     let mut requests = JoinSet::new();
     for (start, end) in spans {
-        let (client, url) = (client.clone(), first.url().clone());
+        let (client, url) = (client.clone(), url.clone());
         requests.spawn(async move {
             let range = format!("bytes={start}-{}", end - 1);
             let response = get(&client, url, Some(range)).await.ok()?;
             Some((start, end, response))
         });
     }
-    let version = |r: &Response| {
-        [header::ETAG, header::LAST_MODIFIED, header::CONTENT_ENCODING]
-            .map(|name| r.headers().get(name).cloned())
-    };
     let mut parts = Vec::new();
     // A server that queues extra connections instead of refusing them must not stall the download.
     let answers = async {
         while let Some(answer) = requests.join_next().await {
             let (start, end, response) = answer.ok()??;
-            let same = content_range(&response) == Some((start, end - 1, total))
-                && version(&response) == version(first);
+            let same =
+                content_range(&response) == Some((start, end - 1, total)) && version(&response) == expected;
             parts.push(same.then_some((start, end, response))?);
         }
         Some(parts)
@@ -323,21 +363,35 @@ fn is_compressed(response: &Response, name: &str) -> bool {
     packed && !name.to_ascii_lowercase().ends_with("gz")
 }
 
-/// Writes `length` bytes of the response (all of it when unknown) where `file` stands.
+/// Writes `length` bytes of the response (all of it when unknown) where `file` stands. `rest` then says
+/// how many more to carry on with, for the first stream, whose response runs to the end of the file.
 async fn receive(
     mut response: Response,
     mut file: File,
     length: Option<u64>,
+    mut rest: Option<oneshot::Receiver<u64>>,
     downloaded: Arc<AtomicU64>,
 ) -> Result<File, String> {
     let mut left = length.unwrap_or(u64::MAX);
-    while left > 0 {
-        let Some(piece) = response.chunk().await.map_err(|_| LOST)? else {
-            break;
-        };
-        // The first stream's response runs to the end of the file; it stops where the next one starts.
+    let mut piece = Bytes::new();
+    loop {
+        if left == 0 {
+            left = match rest.take() {
+                Some(rest) => rest.await.unwrap_or(0),
+                None => 0,
+            };
+            if left == 0 {
+                break;
+            }
+        }
+        if piece.is_empty() {
+            match response.chunk().await.map_err(|_| LOST)? {
+                Some(next) => piece = next,
+                None => break,
+            }
+        }
         let take = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        file.write_all(&piece[..take]).await.map_err(save_error)?;
+        file.write_all(&piece.split_to(take)).await.map_err(save_error)?;
         left -= take as u64;
         downloaded.fetch_add(take as u64, Ordering::Relaxed);
     }

@@ -473,7 +473,14 @@ async fn small_and_uneven_files_arrive_exactly() {
 
 #[tokio::test]
 async fn a_server_that_mishandles_parts_never_corrupts_the_file() {
-    for parts in [Parts::Ignored, Parts::Refused, Parts::WrongRange, Parts::Changed] {
+    for parts in [
+        Parts::Ignored,
+        Parts::Refused,
+        Parts::WrongRange,
+        Parts::Changed,
+        Parts::Queued,
+        Parts::Rejected,
+    ] {
         let body = content(100_003);
         let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(parts))]).await;
         let folder = Folder::new("mishandled");

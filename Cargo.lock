@@ -4489,10 +4489,12 @@ dependencies = [
 name = "zipdm-engine"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "percent-encoding",
  "reqwest",
  "serde",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
