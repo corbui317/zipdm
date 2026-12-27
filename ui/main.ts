@@ -88,18 +88,19 @@ form.addEventListener("submit", async (event) => {
 const update = document.querySelector<HTMLElement>("#update")!;
 const offer = update.querySelector("p")!;
 const install = document.querySelector<HTMLButtonElement>("#install")!;
+const later = document.querySelector<HTMLButtonElement>("#later")!;
 
 install.addEventListener("click", async () => {
-  install.disabled = true;
+  install.disabled = later.hidden = true;
   offer.textContent = "Downloading the update…";
   try {
     await __TAURI__.core.invoke("install_update", {});
   } catch (refused) {
     offer.textContent = String(refused);
-    install.disabled = false;
+    install.disabled = later.hidden = false;
   }
 });
-document.querySelector("#later")!.addEventListener("click", () => (update.hidden = true));
+later.addEventListener("click", () => (update.hidden = true));
 
 // shortcut: checked at startup only; check on a timer once zipdm stays running in the tray.
 __TAURI__.core
