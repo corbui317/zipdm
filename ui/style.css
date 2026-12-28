@@ -1,6 +1,8 @@
 :root { font: 14px system-ui, sans-serif; }
 body { margin: 16px; }
 form { display: flex; gap: 8px; }
+label { display: flex; align-items: center; gap: 4px; }
+#streams { flex: none; width: 4em; }
 input { flex: 1; min-width: 0; font: inherit; padding: 6px 8px; }
 button { font: inherit; padding: 6px 16px; }
 ul { list-style: none; padding: 0; }

@@ -5,14 +5,18 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-# HTTP/1.1 only on purpose: later tickets need one connection per stream.
+bytes = "1"
+# HTTP/1.1 only on purpose: each stream needs its own connection.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
-tokio = { version = "1", features = ["rt", "sync", "fs", "io-util", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "fs", "io-util", "time", "macros"] }
 percent-encoding = "2"
 sha2 = "0.11"
 sha1 = "0.11"
 md-5 = "0.11"
 serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

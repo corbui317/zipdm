@@ -6,11 +6,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zipdm_engine::Engine;
 
 #[tauri::command]
-async fn add(link: String, app: AppHandle, engine: State<'_, Engine>) -> Result<u64, String> {
+async fn add(link: String, streams: usize, app: AppHandle, engine: State<'_, Engine>) -> Result<u64, String> {
     let folder = app
         .path()
         .download_dir()
         .map_err(|e| format!("Couldn't find the Downloads folder: {e}."))?;
+    engine.set_streams(streams);
     engine.add(&link, folder)
 }
 
