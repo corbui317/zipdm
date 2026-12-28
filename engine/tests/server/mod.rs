@@ -20,6 +20,8 @@ pub struct Reply {
     hold: Option<Arc<Notify>>,
     /// Close the connection without answering at all.
     hang_up: bool,
+    /// Send the answer to the first request at full speed, whatever `pace` says.
+    fast_first: bool,
     /// How a request for part of the file is treated. `None` ignores it and sends the whole file.
     parts: Option<Parts>,
     /// Send the body in pieces of this size, pausing this long after each. `None` sends two halves.
@@ -30,6 +32,8 @@ pub struct Reply {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Parts {
     Honest,
+    /// Honest, but sends no tag or date.
+    Untagged,
     /// Sends the whole file with a 200.
     Ignored,
     /// Refuses them, like a server that limits connections.
@@ -64,9 +68,15 @@ impl Reply {
             cut_after: None,
             hold: None,
             hang_up: false,
+            fast_first: false,
             parts: None,
             pace: None,
         }
+    }
+
+    pub fn fast_first(mut self) -> Reply {
+        self.fast_first = true;
+        self
     }
 
     /// Sends 100 KB a second.
@@ -125,6 +135,7 @@ struct Traffic {
     /// Body bytes sent.
     sent: AtomicUsize,
     one_at_a_time: AtomicBool,
+    down: AtomicBool,
     open: AtomicUsize,
 }
 
@@ -155,6 +166,11 @@ impl Server {
 
     pub fn sent(&self) -> usize {
         self.traffic.sent.load(Ordering::SeqCst)
+    }
+
+    /// From now on, hang up on every request.
+    pub fn go_down(&self) {
+        self.traffic.down.store(true, Ordering::SeqCst);
     }
 
     /// From now on, refuse a request that arrives while another is being answered.
@@ -207,7 +223,10 @@ async fn serve(
     if traffic.open.fetch_add(1, Ordering::SeqCst) > 0 && traffic.one_at_a_time.load(Ordering::SeqCst) {
         reply = Reply::status("503 Service Unavailable", Vec::new());
     }
-    if !reply.hang_up {
+    if reply.fast_first && range == "bytes=0-" {
+        reply.pace = None;
+    }
+    if !reply.hang_up && !traffic.down.load(Ordering::SeqCst) {
         let _ = send(&mut socket, reply, &traffic).await;
     }
     traffic.open.fetch_sub(1, Ordering::SeqCst);
@@ -234,7 +253,7 @@ fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
                 version = 2;
                 reply.body.iter_mut().for_each(|b| *b = !*b);
             }
-            Parts::Honest | Parts::WrongRange | Parts::Queued | Parts::Rejected => {}
+            Parts::Honest | Parts::Untagged | Parts::WrongRange | Parts::Queued | Parts::Rejected => {}
         }
     }
     if from >= total {
@@ -243,8 +262,12 @@ fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
     let shift = usize::from(from > 0 && parts == Parts::WrongRange);
     reply.body = reply.body[from - shift..=to - shift].to_vec();
     reply.status = "206 Partial Content";
+    let tag = match parts {
+        Parts::Untagged => String::new(),
+        _ => format!("\r\nETag: \"{version}\""),
+    };
     reply.header(&format!(
-        "Content-Range: bytes {}-{}/{total}\r\nETag: \"{version}\"",
+        "Content-Range: bytes {}-{}/{total}{tag}",
         from - shift,
         to - shift
     ))

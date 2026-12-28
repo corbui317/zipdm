@@ -59,6 +59,8 @@ enum Command {
     Pause,
     Resume,
     Remove,
+    /// Say again what this download is, for an interface that has just started listening.
+    Show,
 }
 
 pub struct Engine {
@@ -77,7 +79,10 @@ impl Engine {
     pub fn new(state: PathBuf) -> Result<(Engine, mpsc::UnboundedReceiver<Event>), String> {
         std::fs::create_dir_all(&state).map_err(save_error)?;
         let lock = std::fs::File::create(state.join("lock")).map_err(save_error)?;
-        lock.try_lock().map_err(|_| "zipdm is already running.")?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => "zipdm is already running.".to_string(),
+            std::fs::TryLockError::Error(error) => save_error(error),
+        })?;
         let (events, receiver) = mpsc::unbounded_channel();
         let client = reqwest::Client::builder()
             .user_agent(concat!("zipdm/", env!("CARGO_PKG_VERSION")))
@@ -121,7 +126,7 @@ impl Engine {
             parts: Vec::new(),
         };
         record::save(&record::path(&self.state, id), &record).map_err(save_error)?;
-        self.spawn(id, record);
+        self.spawn(id, record, false);
         Ok(id)
     }
 
@@ -129,8 +134,10 @@ impl Engine {
     /// Must be called inside a Tokio runtime.
     pub fn restore(&self) {
         for (id, record) in record::load_all(&self.state) {
-            if !self.downloads.lock().unwrap().contains_key(&id) {
-                self.spawn(id, record);
+            if self.downloads.lock().unwrap().contains_key(&id) {
+                self.send(id, Command::Show);
+            } else {
+                self.spawn(id, record, true);
             }
         }
     }
@@ -155,7 +162,7 @@ impl Engine {
         }
     }
 
-    fn spawn(&self, id: u64, record: Record) {
+    fn spawn(&self, id: u64, record: Record, restored: bool) {
         let (commands, receiver) = mpsc::unbounded_channel();
         self.downloads.lock().unwrap().insert(id, commands);
         let download = Download {
@@ -165,7 +172,7 @@ impl Engine {
             path: record::path(&self.state, id),
             record: Arc::new(Mutex::new(record)),
         };
-        tokio::spawn(download.drive(receiver));
+        tokio::spawn(download.drive(receiver, restored));
     }
 }
 
@@ -204,10 +211,11 @@ struct Download {
 
 impl Download {
     /// Lives as long as the download is unfinished, so only one place ever changes its files.
-    async fn drive(self, mut commands: mpsc::UnboundedReceiver<Command>) {
-        if self.record.lock().unwrap().paused {
-            self.show();
-            self.emit(Event::Paused { id: self.id });
+    /// `keep` is true once the download has outlived a pause or a restart: from then on a failure never
+    /// throws it away, so being offline can't lose the link.
+    async fn drive(self, mut commands: mpsc::UnboundedReceiver<Command>, mut keep: bool) {
+        if keep {
+            self.announce();
         }
         loop {
             let paused = self.record.lock().unwrap().paused;
@@ -217,8 +225,9 @@ impl Download {
                         self.record.lock().unwrap().paused = false;
                         self.save().await;
                     }
-                    Some(Command::Remove) => return self.removed(),
-                    Some(Command::Pause) => {}
+                    Some(Command::Remove) if self.removed() => return,
+                    Some(Command::Show) => self.announce(),
+                    Some(Command::Pause | Command::Remove) => {}
                     None => return,
                 }
                 continue;
@@ -242,23 +251,28 @@ impl Download {
                     return;
                 }
                 End::Paused => {
+                    keep = true;
                     self.record.lock().unwrap().paused = true;
                     self.save().await;
                     self.emit(Event::Paused { id });
                 }
-                End::Removed => return self.removed(),
+                End::Removed => {
+                    if self.removed() {
+                        return;
+                    }
+                }
                 End::Closed => return self.save().await,
                 End::Failed(message) => {
                     let resumable = {
                         let mut record = self.record.lock().unwrap();
-                        let keep = record.resumable && record.name.is_some();
-                        record.paused = keep;
-                        keep
+                        let kept = keep || (record.resumable && record.name.is_some());
+                        record.paused = kept;
+                        kept
                     };
                     if resumable {
                         self.save().await;
                     } else {
-                        self.discard();
+                        let _ = self.discard();
                     }
                     self.emit(Event::Failed {
                         id,
@@ -277,7 +291,14 @@ impl Download {
         let fresh = {
             let mut record = self.record.lock().unwrap();
             if let Some(temporary) = record.temporary.clone().filter(|_| record.name.is_some()) {
-                let length = std::fs::metadata(&temporary).map(|m| m.len()).ok();
+                let length = match std::fs::metadata(&temporary) {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && record.folder.is_dir() => {
+                        None
+                    }
+                    // An unplugged or offline drive: the data may well still be there.
+                    Err(error) => return End::Failed(format!("Couldn't open the partial file: {error}.")),
+                };
                 let complete = record.resumable && record.parts.iter().all(|p| p.done == p.end - p.start);
                 let held = record
                     .parts
@@ -294,6 +315,7 @@ impl Download {
             }
             record.name.is_none()
         };
+        // A fresh one shows itself once the server has named the file.
         if !fresh {
             self.show();
         }
@@ -322,6 +344,7 @@ impl Download {
                     Some(Command::Pause) => return End::Paused,
                     Some(Command::Remove) => return End::Removed,
                     Some(Command::Resume) => {}
+                    Some(Command::Show) => self.show(),
                     None => return End::Closed,
                 },
                 _ = tick.tick() => {
@@ -351,6 +374,8 @@ impl Download {
         if let Err(error) = synced {
             return End::Failed(save_error(error));
         }
+        // Recorded as complete first, so a crash just after the rename doesn't download it all again.
+        self.save().await;
         // The data is complete from here on, so a failure keeps it.
         match take_final_name(&temporary, &record.folder, &name).await {
             Ok(path) => End::Finished(path),
@@ -399,7 +424,8 @@ impl Download {
             record.temporary = Some(temporary.clone());
             record.total = total;
             record.version = version(&response);
-            record.resumable = size > 0;
+            // With no tag or date, a changed file of the same size would be joined onto the old one.
+            record.resumable = size > 0 && record.version[..2].iter().any(Option::is_some);
             record.parts = spans
                 .iter()
                 .map(|&(start, end)| Part {
@@ -413,7 +439,9 @@ impl Download {
         if streams > 1 {
             make_sparse(&file);
         }
-        self.save().await;
+        // Not `save`: a pause or remove could drop that half way, and it would finish after them.
+        let record = self.record.lock().unwrap().clone();
+        let _ = record::save(&self.path, &record);
 
         let mut writers = JoinSet::new();
         let opening = open_parts(
@@ -567,6 +595,13 @@ impl Download {
         }
     }
 
+    fn announce(&self) {
+        self.show();
+        if self.record.lock().unwrap().paused {
+            self.emit(Event::Paused { id: self.id });
+        }
+    }
+
     fn progress(&self, downloaded: u64, speed: u64) {
         let total = self.record.lock().unwrap().total;
         self.emit(Event::Progress {
@@ -581,21 +616,42 @@ impl Download {
         let _ = self.events.send(event);
     }
 
-    /// shortcut: a failed save is retried a second later without telling the user.
+    /// shortcut: a failed save isn't reported; while running it is tried again a second later.
     async fn save(&self) {
         let record = self.record.lock().unwrap().clone();
         let path = self.path.clone();
         let _ = tokio::task::spawn_blocking(move || record::save(&path, &record)).await;
     }
 
-    fn discard(&self) {
-        self.record.lock().unwrap().start_over();
+    /// Deletes the temporary file and the record. On failure both are left.
+    fn discard(&self) -> std::io::Result<()> {
+        let temporary = self.record.lock().unwrap().temporary.clone();
+        if let Some(temporary) = temporary {
+            match std::fs::remove_file(temporary) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
         let _ = std::fs::remove_file(&self.path);
+        Ok(())
     }
 
-    fn removed(&self) {
-        self.discard();
-        self.emit(Event::Removed { id: self.id });
+    /// False when the file couldn't be deleted: the download stays, so it can be removed again.
+    fn removed(&self) -> bool {
+        let id = self.id;
+        match self.discard() {
+            Ok(()) => self.emit(Event::Removed { id }),
+            Err(error) => {
+                self.record.lock().unwrap().paused = true;
+                self.emit(Event::Failed {
+                    id,
+                    message: format!("Couldn't delete the partial file: {error}."),
+                    resumable: true,
+                });
+                return false;
+            }
+        }
+        true
     }
 }
 

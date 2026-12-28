@@ -818,7 +818,7 @@ async fn killing_the_engine_at_random_points_never_corrupts_the_file() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos() as u64;
-        let life = if run == 0 { 2_500 } else { 100 + random % 2_000 };
+        let life = if run < 2 { 2_500 } else { 100 + random % 2_000 };
         let started = std::time::Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -842,12 +842,103 @@ async fn killing_the_engine_at_random_points_never_corrupts_the_file() {
 
     assert!(kills > 0, "finished before it could be killed");
     assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), body);
-    // The second run asked for less than whole parts: progress from before the crash was kept.
+    assert_eq!(folder.names(), ["a.bin"]);
+    // The first run got about 2 s into each part at 40 KB/s. The second must carry on from well into
+    // every one of them: a crash costs seconds, not the download.
     let asked = server.ranges();
     assert!(
-        asked[8..]
+        asked[8..16]
             .iter()
-            .any(|r| r[6..r.find('-').unwrap()].parse::<usize>().unwrap() % (body.len() / 8) > 0),
+            .all(|r| r[6..r.find('-').unwrap()].parse::<usize>().unwrap() % (body.len() / 8) >= 10_000),
         "{asked:?}"
     );
+}
+
+#[tokio::test]
+async fn a_finished_part_is_not_fetched_again() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly().fast_first();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("finished-part");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(4);
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 130_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    let resumed = &server.ranges()[4..];
+    assert_eq!(resumed.len(), 3, "{resumed:?}");
+    assert!(resumed.iter().all(|r| !r.ends_with("-99999")), "{resumed:?}");
+}
+
+#[tokio::test]
+async fn a_server_with_no_tag_or_date_cant_be_resumed() {
+    let reply = Reply::ok(content(1_000)).parts(Parts::Untagged);
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("untagged");
+
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+
+    assert!(
+        matches!(events[0], Event::Started { resumable: false, .. }),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_download_survives_its_folder_being_unavailable_at_restart() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("unplugged");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
+    quit(engine, events).await;
+    let elsewhere = folder.0.with_extension("unplugged");
+    std::fs::rename(&folder.0, &elsewhere).unwrap();
+
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    until(&mut events, |e| {
+        matches!(e, Event::Failed { resumable: true, .. })
+    })
+    .await;
+    std::fs::rename(&elsewhere, &folder.0).unwrap();
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    assert_eq!(folder.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn reopening_offline_keeps_a_download_that_cant_resume() {
+    let reply = Reply::ok(content(200_000)).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("offline");
+    let (engine, mut events) = folder.engine();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    quit(engine, events).await;
+    server.go_down();
+
+    for _ in 0..2 {
+        let (engine, mut events) = folder.engine();
+        engine.restore();
+        let seen = until(&mut events, |e| {
+            matches!(e, Event::Failed { .. } | Event::Paused { .. })
+        })
+        .await;
+        assert!(
+            matches!(seen[0], Event::Started { .. }),
+            "no name for the row: {seen:?}"
+        );
+        quit(engine, events).await;
+    }
 }
