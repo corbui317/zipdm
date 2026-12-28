@@ -8,6 +8,7 @@ button { font: inherit; padding: 6px 16px; }
 ul { list-style: none; padding: 0; }
 li { padding: 10px 0; border-bottom: 1px solid #8884; overflow-wrap: anywhere; }
 progress { width: 100%; }
+#update { margin-bottom: 16px; }
 #error:empty { display: none; }
 #error, .failed { color: #c0392b; }
 .matched { color: #1e8449; }

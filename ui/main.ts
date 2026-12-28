@@ -216,3 +216,32 @@ form.addEventListener("submit", async (event) => {
     error.textContent = String(refused);
   }
 });
+
+// Nothing installs until the user presses the button.
+const update = document.querySelector<HTMLElement>("#update")!;
+const offer = update.querySelector("p")!;
+const install = document.querySelector<HTMLButtonElement>("#install")!;
+const later = document.querySelector<HTMLButtonElement>("#later")!;
+
+install.addEventListener("click", async () => {
+  install.disabled = later.hidden = true;
+  offer.textContent = "Downloading the update…";
+  try {
+    await __TAURI__.core.invoke("install_update", {});
+  } catch (refused) {
+    offer.textContent = String(refused);
+    install.disabled = later.hidden = false;
+  }
+});
+later.addEventListener("click", () => (update.hidden = true));
+
+// shortcut: checked at startup only; check on a timer once zipdm stays running in the tray.
+__TAURI__.core
+  .invoke<string | null>("check_update", {})
+  .then((version) => {
+    if (!version) return;
+    update.hidden = false;
+    offer.textContent = `zipdm ${version} is available.`;
+  })
+  // Offline, or no release yet: nothing to offer.
+  .catch(console.warn);

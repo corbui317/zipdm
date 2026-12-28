@@ -1,0 +1,56 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal
+      - run: npm ci
+      - name: Build the signed installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          if (-not $config.plugins.updater.pubkey) { throw "No updater public key in tauri.conf.json. See README." }
+          # The tag sets the app's version.
+          @{ version = $env:GITHUB_REF_NAME.Substring(1); bundle = @{ createUpdaterArtifacts = $true } } |
+            ConvertTo-Json | Set-Content release.json
+          npm run tauri build -- --config release.json
+          if ($LASTEXITCODE) { throw "The build failed." }
+          # tauri only warns when the private key doesn't match, and no installed copy would accept the update.
+          function KeyId($text) {
+            $line = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text.Trim())).Split("`n")[1]
+            [BitConverter]::ToString([Convert]::FromBase64String($line.Trim())[2..9])
+          }
+          $signature = Get-Content (Get-Item target/release/bundle/nsis/*-setup.exe.sig) -Raw
+          if ((KeyId $signature) -ne (KeyId $config.plugins.updater.pubkey)) {
+            throw "The signing key doesn't match the public key in tauri.conf.json."
+          }
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = Get-Item target/release/bundle/nsis/*-setup.exe
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$($setup.Name)"
+          @{
+            version = $env:GITHUB_REF_NAME.Substring(1)
+            platforms = @{ "windows-x86_64" = @{ url = $url; signature = (Get-Content "$setup.sig" -Raw).Trim() } }
+          } | ConvertTo-Json -Depth 4 | Set-Content latest.json
+          # A pre-release such as v1.0.0-beta.1 must not become "latest", which installed copies follow.
+          $pre = @(if ($env:GITHUB_REF_NAME -like "*-*") { "--prerelease" })
+          gh release create $env:GITHUB_REF_NAME $setup.FullName latest.json --verify-tag --generate-notes @pre
+          if ($LASTEXITCODE) { throw "Couldn't publish the release." }

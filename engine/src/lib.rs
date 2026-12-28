@@ -73,6 +73,7 @@ pub struct Engine {
     events: mpsc::UnboundedSender<Event>,
     state: PathBuf,
     next_id: AtomicU64,
+    running: Arc<AtomicUsize>,
     streams: AtomicUsize,
     downloads: Mutex<HashMap<u64, mpsc::UnboundedSender<Command>>>,
     /// Held so that a second zipdm can't write to the same downloads.
@@ -100,11 +101,17 @@ impl Engine {
             events,
             next_id: AtomicU64::new(record::ids(&state).max().unwrap_or(0) + 1),
             state,
+            running: Arc::default(),
             streams: AtomicUsize::new(8),
             downloads: Mutex::default(),
             _lock: lock,
         };
         Ok((engine, receiver))
+    }
+
+    /// How many downloads are under way: not paused, finished or failed.
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
     }
 
     /// How many connections each download added from now on uses, from 1 to 32.
@@ -170,14 +177,17 @@ impl Engine {
     fn spawn(&self, id: u64, record: Record, restored: bool) {
         let (commands, receiver) = mpsc::unbounded_channel();
         self.downloads.lock().unwrap().insert(id, commands);
+        // Counted here, not in the task, so it shows as soon as `add` returns.
+        let counted = (!record.paused).then(|| Counted::new(&self.running));
         let download = Download {
             id,
             client: self.client.clone(),
             events: self.events.clone(),
+            running: self.running.clone(),
             path: record::path(&self.state, id),
             record: Arc::new(Mutex::new(record)),
         };
-        tokio::spawn(download.drive(receiver, restored));
+        tokio::spawn(download.drive(receiver, restored, counted));
     }
 }
 
@@ -189,6 +199,22 @@ fn parse(link: &str) -> Result<reqwest::Url, String> {
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or_else(|| "That isn't an HTTP or HTTPS link.".to_string())
+}
+
+/// One of the downloads under way, for as long as it is held.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(running: &Arc<AtomicUsize>) -> Counted {
+        running.fetch_add(1, Ordering::SeqCst);
+        Counted(running.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// How a stretch of downloading ended.
@@ -210,6 +236,7 @@ struct Download {
     id: u64,
     client: reqwest::Client,
     events: mpsc::UnboundedSender<Event>,
+    running: Arc<AtomicUsize>,
     /// Where the record is saved.
     path: PathBuf,
     record: Shared,
@@ -219,7 +246,13 @@ impl Download {
     /// Lives as long as the download is unfinished, so only one place ever changes its files.
     /// `keep` is true once the download has outlived a pause or a restart: from then on a failure never
     /// throws it away, so being offline can't lose the link.
-    async fn drive(self, mut commands: mpsc::UnboundedReceiver<Command>, mut keep: bool) {
+    async fn drive(
+        self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut keep: bool,
+        // Dropped before the event that says so, so whoever hears it already sees the lower count.
+        mut counted: Option<Counted>,
+    ) {
         if keep {
             self.announce();
         }
@@ -228,6 +261,7 @@ impl Download {
             if paused {
                 match commands.recv().await {
                     Some(Command::Resume) => {
+                        counted = Some(Counted::new(&self.running));
                         self.record.lock().unwrap().paused = false;
                         self.save().await;
                     }
@@ -239,12 +273,15 @@ impl Download {
                 continue;
             }
             let id = self.id;
-            match self.run(&mut commands).await {
+            let end = self.run(&mut commands).await;
+            match end {
                 End::Finished(path, marked) => {
+                    drop(counted.take());
                     let _ = std::fs::remove_file(&self.path);
                     return self.emit(Event::Finished { id, path, marked });
                 }
                 End::Unnamed(message) => {
+                    drop(counted.take());
                     let _ = std::fs::remove_file(&self.path);
                     return self.emit(Event::Failed {
                         id,
@@ -260,9 +297,11 @@ impl Download {
                     keep = true;
                     self.record.lock().unwrap().paused = true;
                     self.save().await;
+                    drop(counted.take());
                     self.emit(Event::Paused { id });
                 }
                 End::Removed => {
+                    drop(counted.take());
                     if self.removed() {
                         return;
                     }
@@ -280,6 +319,7 @@ impl Download {
                     } else {
                         let _ = self.discard();
                     }
+                    drop(counted.take());
                     self.emit(Event::Failed {
                         id,
                         message,

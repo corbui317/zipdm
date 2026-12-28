@@ -2,6 +2,10 @@
 
 A free, open-source Windows download manager. Today it downloads a pasted HTTP or HTTPS link to your Downloads folder, in 8 streams when the server allows it, and shows progress, speed and time left. You can pause, resume and remove downloads, and unfinished ones survive quitting, a crash or a restart. Finished files are marked as from the internet, and you can paste a checksum to verify one. zipdm never opens or runs a file. The plan is in [issue #2](https://github.com/corbui317/zipdm/issues/2).
 
+## Install
+
+Run `zipdm_<version>_x64-setup.exe` from the [latest release](https://github.com/corbui317/zipdm/releases/latest). It installs for your own account and needs no admin rights. Early builds are unsigned, so Windows SmartScreen may warn you: choose **More info**, then **Run anyway**. Uninstalling leaves your downloads alone. When a new version is out, zipdm asks before installing it.
+
 ## Layout
 
 - `engine/`: all download logic, as a Rust library with no interface dependency.
@@ -15,7 +19,22 @@ You need [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 22 an
 npm ci
 npm run tauri dev                    # run the app
 npm run tauri build -- --no-bundle   # release build, in target/release
+npm run tauri build                  # plus the Windows installer, in target/release/bundle/nsis
 ```
+
+GitHub also builds the installer on every push, as the `zipdm-installer` artifact of the CI run.
+
+## Release
+
+Installed copies accept an update only if it's signed with the project's updater key. This is set up once:
+
+1. `npm run tauri signer generate -- -w ~/.tauri/zipdm.key`, and choose a password.
+2. Put the contents of `~/.tauri/zipdm.key.pub` in `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+3. Add two repository secrets: `TAURI_SIGNING_PRIVATE_KEY` (the contents of `~/.tauri/zipdm.key`) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+Keep a backup of the key. Never commit it. Without it, installed copies can't be updated.
+
+Then push a version tag, such as `git tag v0.2.0 && git push origin v0.2.0`. GitHub publishes the release with the installer and the update manifest.
 
 ## Test
 

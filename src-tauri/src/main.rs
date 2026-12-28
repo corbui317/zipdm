@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::{Update, UpdaterExt};
 use zipdm_engine::Engine;
 
 #[tauri::command]
@@ -37,6 +38,37 @@ fn remove(id: u64, engine: State<Engine>) {
     engine.remove(id);
 }
 
+async fn find_update(app: &AppHandle) -> Result<Option<Update>, String> {
+    let updater = app.updater().map_err(update_error)?;
+    updater.check().await.map_err(update_error)
+}
+
+fn update_error(error: tauri_plugin_updater::Error) -> String {
+    format!("Couldn't update: {error}.")
+}
+
+/// The version on offer, if it's newer than this one.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    Ok(find_update(&app).await?.map(|update| update.version))
+}
+
+/// Downloads the update, checks its signature, then closes zipdm to install it.
+#[tauri::command]
+async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(), String> {
+    // Restarting would interrupt what is downloading. Paused downloads are saved and stay paused.
+    let idle = || match engine.running() {
+        0 => Ok(()),
+        _ => Err("Downloads are still running. Pause them, or update when they finish."),
+    };
+    idle()?;
+    let update = find_update(&app).await?.ok_or("There's no update to install.")?;
+    let installer = update.download(|_, _| {}, || {}).await.map_err(update_error)?;
+    // One may have started while the update was downloading.
+    idle()?;
+    update.install(installer).map_err(update_error)
+}
+
 // shortcut: trusts the path from our own page; look it up by download id once the engine keeps a list.
 #[tauri::command]
 async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
@@ -45,8 +77,16 @@ async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
-            add, restore, pause, resume, remove, verify
+            add,
+            restore,
+            pause,
+            resume,
+            remove,
+            verify,
+            check_update,
+            install_update
         ])
         .setup(|app| {
             // Fails when zipdm is already running, which ends this second copy.

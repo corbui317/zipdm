@@ -1036,3 +1036,55 @@ async fn text_that_isnt_a_checksum_and_a_missing_file_are_explained() {
     let error = zipdm_engine::verify(&path, &"0".repeat(64)).await.unwrap_err();
     assert!(error.starts_with("Couldn't read the file:"), "{error}");
 }
+
+#[tokio::test]
+async fn counts_a_split_download_as_one_running_until_it_ends() {
+    let release = Arc::new(Notify::new());
+    let reply = Reply::ok(content(80_003))
+        .parts(Parts::Honest)
+        .hold_halfway(release.clone());
+    let server = Server::start(vec![("/file", reply)]).await;
+    let folder = Folder::new("running");
+    let (engine, mut events) = folder.engine();
+    assert_eq!(engine.running(), 0);
+
+    engine.add(&server.url("/file"), folder.0.clone()).unwrap();
+    assert_eq!(engine.running(), 1);
+
+    // Every held stream needs its own release.
+    let releasing = tokio::spawn(async move {
+        loop {
+            release.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    while !matches!(next(&mut events).await, Event::Finished { .. }) {}
+    releasing.abort();
+    assert_eq!(engine.running(), 0);
+    assert_eq!(sorted_ranges(&server).len(), 8);
+}
+
+#[tokio::test]
+async fn a_paused_download_doesnt_count_as_running() {
+    let reply = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("idle");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+
+    engine.pause(id);
+    until(&mut events, paused).await;
+    assert_eq!(engine.running(), 0);
+    quit(engine, events).await;
+
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    assert_eq!(engine.running(), 0);
+    until(&mut events, paused).await;
+    engine.resume(id);
+    until(&mut events, |e| matches!(e, Event::Progress { .. })).await;
+    assert_eq!(engine.running(), 1);
+    until(&mut events, finished).await;
+    assert_eq!(engine.running(), 0);
+}
