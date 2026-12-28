@@ -813,18 +813,31 @@ async fn killing_the_engine_at_random_points_never_corrupts_the_file() {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        // The first run lives long enough to have saved; the rest die anywhere.
+        // Kills are timed from what the server has seen, not from the spawn: starting a process takes
+        // over a second on a busy Windows machine. The first run gets half the file, so it has saved, the
+        // second gets all its requests out, and the rest die anywhere, every third one while starting.
         let random = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos() as u64;
-        let life = if run < 2 { 2_500 } else { 100 + random % 2_000 };
+        let requests = server.ranges().len();
         let started = std::time::Instant::now();
+        let mut underway = None;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);
             }
-            if started.elapsed() >= Duration::from_millis(life) {
+            if underway.is_none() && server.ranges().len() > requests {
+                underway = Some(std::time::Instant::now());
+            }
+            let due = match run {
+                0 => server.sent() >= body.len() / 2,
+                1 => server.ranges().len() >= requests + 8,
+                _ if run % 3 == 2 => started.elapsed() >= Duration::from_millis(random % 500),
+                _ => underway.is_some_and(|u| u.elapsed() >= Duration::from_millis(100 + random % 2_000)),
+            };
+            // A child with nothing left to ask for is only caught by the time limit.
+            if due || started.elapsed() >= Duration::from_secs(20) {
                 child.kill().unwrap();
                 child.wait().unwrap();
                 break None;
@@ -843,7 +856,7 @@ async fn killing_the_engine_at_random_points_never_corrupts_the_file() {
     assert!(kills > 0, "finished before it could be killed");
     assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), body);
     assert_eq!(folder.names(), ["a.bin"]);
-    // The first run got about 2 s into each part at 40 KB/s. The second must carry on from well into
+    // The first run got about half way into each part. The second must carry on from well into
     // every one of them: a crash costs seconds, not the download.
     let asked = server.ranges();
     assert!(
