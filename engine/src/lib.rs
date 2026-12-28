@@ -1,7 +1,10 @@
 //! All download logic. Knows nothing about the interface: commands go in, events come out.
 
+mod checksum;
 mod name;
 mod record;
+
+pub use checksum::verify;
 
 use bytes::Bytes;
 use record::{Part, Record, Shared};
@@ -46,6 +49,8 @@ pub enum Event {
     Finished {
         id: u64,
         path: PathBuf,
+        /// False when the file couldn't be marked as from the internet, so Windows won't warn.
+        marked: bool,
     },
     Failed {
         id: u64,
@@ -188,7 +193,8 @@ fn parse(link: &str) -> Result<reqwest::Url, String> {
 
 /// How a stretch of downloading ended.
 enum End {
-    Finished(PathBuf),
+    /// The path, and whether it could be marked as from the internet.
+    Finished(PathBuf, bool),
     /// All the data is there, but it couldn't be given its name.
     Unnamed(String),
     /// It had already finished before zipdm last stopped.
@@ -234,9 +240,9 @@ impl Download {
             }
             let id = self.id;
             match self.run(&mut commands).await {
-                End::Finished(path) => {
+                End::Finished(path, marked) => {
                     let _ = std::fs::remove_file(&self.path);
-                    return self.emit(Event::Finished { id, path });
+                    return self.emit(Event::Finished { id, path, marked });
                 }
                 End::Unnamed(message) => {
                     let _ = std::fs::remove_file(&self.path);
@@ -377,8 +383,10 @@ impl Download {
         // Recorded as complete first, so a crash just after the rename doesn't download it all again.
         self.save().await;
         // The data is complete from here on, so a failure keeps it.
+        // Marked before it gets its real name, so it never appears under that name unmarked.
+        let marked = mark_from_internet(&temporary).await.is_ok();
         match take_final_name(&temporary, &record.folder, &name).await {
-            Ok(path) => End::Finished(path),
+            Ok(path) => End::Finished(path, marked),
             Err(error) => End::Unnamed(format!(
                 "Downloaded, but couldn't rename it: {error}. The file is at {}.",
                 temporary.display()
@@ -839,6 +847,23 @@ async fn receive(
     if length.is_some() && left > 0 {
         return Err(LOST.to_string());
     }
+    Ok(())
+}
+
+/// Marks the file the way browsers do, so that Windows gives its usual warnings before running it.
+/// Fails on FAT32 and exFAT, which can't hold the mark.
+#[cfg(windows)]
+async fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let mut stream = File::create(stream).await?;
+    stream.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n").await?;
+    stream.flush().await?;
+    stream.sync_all().await
+}
+
+#[cfg(not(windows))]
+async fn mark_from_internet(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

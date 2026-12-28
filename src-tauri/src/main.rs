@@ -1,6 +1,7 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
 use zipdm_engine::Engine;
 
@@ -36,9 +37,17 @@ fn remove(id: u64, engine: State<Engine>) {
     engine.remove(id);
 }
 
+// shortcut: trusts the path from our own page; look it up by download id once the engine keeps a list.
+#[tauri::command]
+async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
+    zipdm_engine::verify(&path, &checksum).await
+}
+
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![add, restore, pause, resume, remove])
+        .invoke_handler(tauri::generate_handler![
+            add, restore, pause, resume, remove, verify
+        ])
         .setup(|app| {
             // Fails when zipdm is already running, which ends this second copy.
             let (engine, mut events) = Engine::new(app.path().app_data_dir()?.join("downloads"))?;

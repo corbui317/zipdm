@@ -3,7 +3,7 @@
 type Download = { id: number } & (
   | { type: "started"; name: string; total: number | null; resumable: boolean }
   | { type: "progress"; downloaded: number; total: number | null; speed: number }
-  | { type: "finished"; path: string }
+  | { type: "finished"; path: string; marked: boolean }
   | { type: "paused" }
   | { type: "removed" }
   | { type: "failed"; message: string; resumable: boolean }
@@ -100,6 +100,44 @@ function size(bytes: number) {
   return `${unit ? bytes.toFixed(1) : bytes} ${units[unit]}`;
 }
 
+function checksumForm(file: string, path: string) {
+  const check = document.createElement("form");
+  const pasted = document.createElement("input");
+  const button = document.createElement("button");
+  const result = document.createElement("div");
+  pasted.placeholder = "Paste a checksum to verify";
+  pasted.setAttribute("aria-label", `Checksum for ${file}`);
+  pasted.autocomplete = "off";
+  button.textContent = "Verify";
+  check.append(pasted, button);
+  const wrapper = document.createElement("div");
+  wrapper.append(check, result);
+  // An old verdict mustn't sit next to newly pasted text.
+  pasted.addEventListener("input", () => (result.textContent = ""));
+  check.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    // Read-only, not disabled: disabling the focused control would drop keyboard focus.
+    if (pasted.readOnly) return;
+    const checksum = pasted.value;
+    result.className = "";
+    result.textContent = "Checking…";
+    pasted.readOnly = true;
+    try {
+      const match = await __TAURI__.core.invoke<boolean>("verify", { path, checksum });
+      result.className = match ? "matched" : "failed";
+      result.textContent = match
+        ? "✓ Checksum matches."
+        : "✗ Checksum does not match. The file is damaged or not the one expected. It has not been deleted.";
+    } catch (refused) {
+      result.className = "failed";
+      result.textContent = String(refused);
+    }
+    pasted.readOnly = false;
+    announce.textContent = `${file}: ${result.textContent}`;
+  });
+  return wrapper;
+}
+
 function timeLeft(seconds: number) {
   if (seconds < 60) return `${Math.ceil(seconds)} sec`;
   const minutes = Math.ceil(seconds / 60);
@@ -144,7 +182,11 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     current.toggle.remove();
     current.remove.remove();
     status.textContent = `Saved to ${payload.path}`;
+    if (!payload.marked) {
+      status.textContent += ". Windows won't warn before opening it: it couldn't be marked as from the internet.";
+    }
     announce.textContent = status.textContent;
+    status.after(checksumForm(name.textContent ?? "", payload.path));
   } else {
     if (payload.resumable) {
       setStopped(current, true);
