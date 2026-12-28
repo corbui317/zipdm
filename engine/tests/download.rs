@@ -3,6 +3,7 @@ mod server;
 use server::{Parts, Reply, Server};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 use zipdm_engine::{Engine, Event};
@@ -13,9 +14,24 @@ struct Folder(PathBuf);
 impl Folder {
     fn new(name: &str) -> Folder {
         let path = std::env::temp_dir().join(format!("zipdm-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Folder(path)
+        let folder = Folder(path);
+        folder.clear();
+        std::fs::create_dir_all(&folder.0).unwrap();
+        folder
+    }
+
+    /// Where the engine keeps its unfinished downloads: next to the folder, not in it.
+    fn state(&self) -> PathBuf {
+        self.0.with_extension("state")
+    }
+
+    fn engine(&self) -> (Engine, UnboundedReceiver<Event>) {
+        Engine::new(self.state()).unwrap()
+    }
+
+    fn clear(&self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(self.state());
     }
 
     fn names(&self) -> Vec<String> {
@@ -30,7 +46,7 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.clear();
     }
 }
 
@@ -50,7 +66,8 @@ async fn next(events: &mut UnboundedReceiver<Event>) -> Event {
 
 /// Downloads one link and returns every event up to the last one.
 async fn download(url: &str, folder: &Path) -> Vec<Event> {
-    let (engine, events) = Engine::new();
+    let state = folder.with_extension("state");
+    let (engine, events) = Engine::new(state).unwrap();
     run(engine, events, url, folder).await
 }
 
@@ -114,7 +131,8 @@ async fn progress_reaches_the_full_size() {
         Event::Started {
             id: 1,
             name: "a.bin".into(),
-            total: Some(50_000)
+            total: Some(50_000),
+            resumable: false
         }
     );
     let last = events.iter().rev().find(|e| matches!(e, Event::Progress { .. }));
@@ -138,7 +156,7 @@ async fn progress_is_reported_while_partial_data_stays_under_a_temporary_name() 
     )])
     .await;
     let folder = Folder::new("temporary");
-    let (engine, mut events) = Engine::new();
+    let (engine, mut events) = folder.engine();
     engine.add(&server.url("/movie.mp4"), folder.0.clone()).unwrap();
 
     assert!(matches!(next(&mut events).await, Event::Started { .. }));
@@ -341,7 +359,8 @@ async fn a_folder_that_cant_be_written_to_is_explained() {
 
 #[tokio::test]
 async fn only_http_and_https_links_are_accepted() {
-    let (engine, _events) = Engine::new();
+    let folder = Folder::new("schemes");
+    let (engine, _events) = folder.engine();
 
     for link in ["not a link", "ftp://example.com/a", "file:///etc/passwd", ""] {
         let error = engine.add(link, std::env::temp_dir()).unwrap_err();
@@ -444,7 +463,7 @@ async fn the_number_of_streams_is_adjustable() {
         let body = content(64_000);
         let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Honest))]).await;
         let folder = Folder::new("adjustable");
-        let (engine, events) = Engine::new();
+        let (engine, events) = folder.engine();
         engine.set_streams(streams);
 
         let events = run(engine, events, &server.url("/a.bin"), &folder.0).await;
@@ -493,17 +512,31 @@ async fn a_server_that_mishandles_parts_never_corrupts_the_file() {
 }
 
 #[tokio::test]
-async fn a_stream_that_drops_fails_the_download_and_leaves_nothing_behind() {
+async fn a_stream_that_drops_keeps_the_download_until_it_is_removed() {
     let reply = Reply::ok(content(100_000)).parts(Parts::Honest).cut_after(5_000);
     let server = Server::start(vec![("/a.bin", reply)]).await;
     let folder = Folder::new("stream-cut");
 
-    let events = download(&server.url("/a.bin"), &folder.0).await;
+    let (engine, mut events) = folder.engine();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
 
-    assert_eq!(
-        failure(&events),
-        "The connection was lost before the file was complete."
-    );
+    loop {
+        match next(&mut events).await {
+            Event::Failed {
+                message, resumable, ..
+            } => {
+                assert_eq!(message, "The connection was lost before the file was complete.");
+                assert!(resumable);
+                break;
+            }
+            Event::Started { .. } | Event::Progress { .. } => {}
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+
+    engine.remove(1);
+    assert_eq!(next(&mut events).await, Event::Removed { id: 1 });
     assert_eq!(folder.names(), Vec::<String>::new());
 }
 
@@ -513,7 +546,7 @@ async fn speed_is_reported_and_falls_to_zero_when_the_download_stalls() {
     let reply = Reply::ok(content(100_000)).hold_halfway(release.clone());
     let server = Server::start(vec![("/a.bin", reply)]).await;
     let folder = Folder::new("speed");
-    let (engine, mut events) = Engine::new();
+    let (engine, mut events) = folder.engine();
     engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
 
     let mut moving = false;
@@ -527,4 +560,294 @@ async fn speed_is_reported_and_falls_to_zero_when_the_download_stalls() {
     }
     release.notify_one();
     while !matches!(next(&mut events).await, Event::Finished { .. }) {}
+}
+
+/// Reads events until one is at least `bytes` in.
+async fn progress_past(events: &mut UnboundedReceiver<Event>, bytes: u64) {
+    loop {
+        match next(events).await {
+            Event::Progress { downloaded, .. } if downloaded >= bytes => return,
+            Event::Progress { .. } | Event::Started { .. } => {}
+            other => panic!("expected progress, got {other:?}"),
+        }
+    }
+}
+
+async fn until(events: &mut UnboundedReceiver<Event>, wanted: fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = vec![next(events).await];
+    while !wanted(seen.last().unwrap()) {
+        seen.push(next(events).await);
+    }
+    seen
+}
+
+fn paused(event: &Event) -> bool {
+    matches!(event, Event::Paused { .. })
+}
+
+fn finished(event: &Event) -> bool {
+    matches!(event, Event::Finished { .. })
+}
+
+/// Drops the engine and waits until its downloads have saved and stopped.
+async fn quit(engine: Engine, mut events: UnboundedReceiver<Event>) {
+    drop(engine);
+    while events.recv().await.is_some() {}
+}
+
+/// Where each request after the first batch of `len` bytes in 4 streams began, within its part.
+fn resumed_offsets(server: &Server, len: usize) -> Vec<usize> {
+    server.ranges()[4..]
+        .iter()
+        .map(|r| r[6..r.find('-').unwrap()].parse::<usize>().unwrap() % (len / 4))
+        .collect()
+}
+
+#[tokio::test]
+async fn pause_stops_traffic_and_resume_fetches_only_what_is_missing() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("pause");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(4);
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+
+    progress_past(&mut events, 100_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent = server.sent();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.sent(), sent, "data still flowing after pause");
+    assert!(sent < body.len());
+
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    assert_eq!(folder.names(), ["a.bin"]);
+    let offsets = resumed_offsets(&server, body.len());
+    assert!(
+        offsets.len() == 4 && offsets.iter().all(|&o| o > 0),
+        "{offsets:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_download_carries_on_after_quitting_and_reopening() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("reopen");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(4);
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
+    quit(engine, events).await;
+
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    let offsets = resumed_offsets(&server, body.len());
+    assert!(
+        offsets.len() == 4 && offsets.iter().all(|&o| o > 0),
+        "{offsets:?}"
+    );
+    assert_eq!(folder.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn a_paused_download_stays_paused_after_reopening_and_can_be_removed() {
+    let reply = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("stays-paused");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    quit(engine, events).await;
+    let requests = server.ranges().len();
+
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    let seen = until(&mut events, paused).await;
+    assert!(
+        matches!(seen[1], Event::Progress { downloaded, .. } if downloaded >= 50_000),
+        "{seen:?}"
+    );
+    assert_eq!(
+        server.ranges().len(),
+        requests,
+        "a paused download asked the server"
+    );
+
+    engine.remove(id);
+    assert_eq!(next(&mut events).await, Event::Removed { id });
+    assert_eq!(folder.names(), Vec::<String>::new());
+    quit(engine, events).await;
+    let (engine, events) = folder.engine();
+    engine.restore();
+    quit(engine, events).await;
+    assert_eq!(server.ranges().len(), requests);
+}
+
+#[tokio::test]
+async fn resuming_never_joins_a_different_version_of_the_file() {
+    for parts in [Parts::Changed, Parts::Refused] {
+        // Four streams refused at first leave one, which is what gets paused.
+        let reply = Reply::ok(content(400_000)).parts(parts).slowly();
+        let server = Server::start(vec![("/a.bin", reply)]).await;
+        let folder = Folder::new("changed");
+        let (engine, mut events) = folder.engine();
+        let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+        progress_past(&mut events, 100_000).await;
+        engine.pause(id);
+        until(&mut events, paused).await;
+
+        engine.resume(id);
+        let seen = until(&mut events, |e| matches!(e, Event::Failed { .. })).await;
+
+        assert!(
+            matches!(seen.last(), Some(Event::Failed { resumable: true, .. })),
+            "{seen:?}"
+        );
+        assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_limits_connections_is_resumed_one_part_at_a_time() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("limited");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(4);
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+
+    // Let the server notice that the paused connections are gone.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    server.limit_to_one_connection();
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+}
+
+#[tokio::test]
+async fn a_download_that_cant_resume_starts_over_cleanly() {
+    let body = content(200_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).slowly())]).await;
+    let folder = Folder::new("start-over");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    assert_eq!(folder.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn a_second_engine_cant_use_the_same_downloads() {
+    let folder = Folder::new("second");
+    let _first = folder.engine();
+
+    let error = Engine::new(folder.state()).err();
+
+    assert_eq!(error.as_deref(), Some("zipdm is already running."));
+}
+
+/// Not a test on its own: the engine process that the crash test below starts and kills.
+#[tokio::test]
+#[ignore]
+async fn engine_process() {
+    let (Ok(url), Ok(folder)) = (std::env::var("CRASH_URL"), std::env::var("CRASH_FOLDER")) else {
+        return;
+    };
+    let folder = Folder(PathBuf::from(folder));
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    // Nothing saved and no file yet: this is the first run, or it was killed before saving anything.
+    let saved = std::fs::read_dir(folder.state())
+        .unwrap()
+        .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "json"));
+    if !saved && !folder.0.join("a.bin").exists() {
+        engine.add(&url, folder.0.clone()).unwrap();
+    }
+    if saved || !folder.0.join("a.bin").exists() {
+        while !matches!(
+            events.recv().await.expect("engine stopped"),
+            Event::Finished { .. }
+        ) {}
+    }
+    // The parent owns the folder.
+    std::mem::forget(folder);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killing_the_engine_at_random_points_never_corrupts_the_file() {
+    let body = content(1_600_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).very_slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("crash");
+
+    let mut kills = 0;
+    for run in 0.. {
+        assert!(run < 40, "never finished");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["engine_process", "--exact", "--ignored"])
+            .env("CRASH_URL", server.url("/a.bin"))
+            .env("CRASH_FOLDER", &folder.0)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The first run lives long enough to have saved; the rest die anywhere.
+        let random = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as u64;
+        let life = if run == 0 { 2_500 } else { 100 + random % 2_000 };
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if started.elapsed() >= Duration::from_millis(life) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        match status {
+            Some(status) => {
+                assert!(status.success(), "the engine process failed");
+                break;
+            }
+            None => kills += 1,
+        }
+    }
+
+    assert!(kills > 0, "finished before it could be killed");
+    assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), body);
+    // The second run asked for less than whole parts: progress from before the crash was kept.
+    let asked = server.ranges();
+    assert!(
+        asked[8..]
+            .iter()
+            .any(|r| r[6..r.find('-').unwrap()].parse::<usize>().unwrap() % (body.len() / 8) > 0),
+        "{asked:?}"
+    );
 }
