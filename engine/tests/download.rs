@@ -1,6 +1,6 @@
 mod server;
 
-use server::{Reply, Server};
+use server::{Parts, Reply, Server};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -50,7 +50,11 @@ async fn next(events: &mut UnboundedReceiver<Event>) -> Event {
 
 /// Downloads one link and returns every event up to the last one.
 async fn download(url: &str, folder: &Path) -> Vec<Event> {
-    let (engine, mut events) = Engine::new();
+    let (engine, events) = Engine::new();
+    run(engine, events, url, folder).await
+}
+
+async fn run(engine: Engine, mut events: UnboundedReceiver<Event>, url: &str, folder: &Path) -> Vec<Event> {
     engine.add(url, folder.to_path_buf()).unwrap();
     let mut seen = Vec::new();
     loop {
@@ -61,6 +65,14 @@ async fn download(url: &str, folder: &Path) -> Vec<Event> {
             return seen;
         }
     }
+}
+
+fn last_speed(events: &[Event]) -> u64 {
+    let mut speeds = events.iter().filter_map(|e| match e {
+        Event::Progress { speed, .. } => Some(*speed),
+        _ => None,
+    });
+    speeds.next_back().expect("no progress")
 }
 
 fn finished_path(events: &[Event]) -> &Path {
@@ -111,7 +123,8 @@ async fn progress_reaches_the_full_size() {
         Some(&Event::Progress {
             id: 1,
             downloaded: 50_000,
-            total: Some(50_000)
+            total: Some(50_000),
+            speed: last_speed(&events)
         })
     );
 }
@@ -392,10 +405,217 @@ async fn an_https_link_is_accepted() {
     assert_eq!(failure(&events), "Couldn't connect to the server.");
 }
 
+/// The requests a ranged download of `len` bytes made, in file order.
+fn sorted_ranges(server: &Server) -> Vec<String> {
+    let mut ranges = server.ranges();
+    ranges.sort_by_key(|r| r[6..r.find('-').unwrap()].parse::<usize>().unwrap());
+    ranges
+}
+
 #[tokio::test]
-async fn counts_a_download_as_running_until_it_ends() {
+async fn a_file_is_fetched_in_eight_streams_by_default() {
+    let body = content(80_003);
+    let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Honest))]).await;
+    let folder = Folder::new("eight");
+
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+
+    assert_eq!(std::fs::read(finished_path(&events)).unwrap(), body);
+    assert_eq!(folder.names(), ["a.bin"]);
+    assert_eq!(
+        sorted_ranges(&server),
+        [
+            "bytes=0-",
+            "bytes=10001-20001",
+            "bytes=20002-30002",
+            "bytes=30003-40002",
+            "bytes=40003-50002",
+            "bytes=50003-60002",
+            "bytes=60003-70002",
+            "bytes=70003-80002",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_number_of_streams_is_adjustable() {
+    // Out of range numbers are pulled back to 1..=32.
+    for (streams, requests) in [(1, 1), (3, 3), (0, 1), (1000, 32)] {
+        let body = content(64_000);
+        let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Honest))]).await;
+        let folder = Folder::new("adjustable");
+        let (engine, events) = Engine::new();
+        engine.set_streams(streams);
+
+        let events = run(engine, events, &server.url("/a.bin"), &folder.0).await;
+
+        assert_eq!(std::fs::read(finished_path(&events)).unwrap(), body);
+        assert_eq!(server.ranges().len(), requests, "{streams} streams");
+    }
+}
+
+#[tokio::test]
+async fn small_and_uneven_files_arrive_exactly() {
+    for len in [0, 1, 5, 7, 8, 9, 17, 100_001] {
+        let body = content(len);
+        let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Honest))]).await;
+        let folder = Folder::new("small");
+
+        let events = download(&server.url("/a.bin"), &folder.0).await;
+
+        assert_eq!(
+            std::fs::read(finished_path(&events)).unwrap(),
+            body,
+            "{len} bytes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_mishandles_parts_never_corrupts_the_file() {
+    for parts in [
+        Parts::Ignored,
+        Parts::Refused,
+        Parts::WrongRange,
+        Parts::Changed,
+        Parts::Queued,
+        Parts::Rejected,
+    ] {
+        let body = content(100_003);
+        let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(parts))]).await;
+        let folder = Folder::new("mishandled");
+
+        let events = download(&server.url("/a.bin"), &folder.0).await;
+
+        assert_eq!(std::fs::read(finished_path(&events)).unwrap(), body);
+        assert_eq!(folder.names(), ["a.bin"]);
+    }
+}
+
+#[tokio::test]
+async fn a_stream_that_drops_fails_the_download_and_leaves_nothing_behind() {
+    let reply = Reply::ok(content(100_000)).parts(Parts::Honest).cut_after(5_000);
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("stream-cut");
+
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+
+    assert_eq!(
+        failure(&events),
+        "The connection was lost before the file was complete."
+    );
+    assert_eq!(folder.names(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn speed_is_reported_and_falls_to_zero_when_the_download_stalls() {
     let release = Arc::new(Notify::new());
-    let reply = Reply::ok(content(1000)).hold_halfway(release.clone());
+    let reply = Reply::ok(content(100_000)).hold_halfway(release.clone());
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("speed");
+    let (engine, mut events) = Engine::new();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+
+    let mut moving = false;
+    loop {
+        match next(&mut events).await {
+            Event::Progress { speed: 0, .. } if moving => break,
+            Event::Progress { speed, .. } => moving |= speed > 0,
+            Event::Started { .. } => {}
+            other => panic!("expected progress, got {other:?}"),
+        }
+    }
+    release.notify_one();
+    while !matches!(next(&mut events).await, Event::Finished { .. }) {}
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_finished_file_is_marked_as_from_the_internet() {
+    // Large enough to arrive in several streams, so the mark is checked on a file put together that way.
+    let body = content(80_003);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest);
+    let server = Server::start(vec![("/setup.exe", reply)]).await;
+    let folder = Folder::new("marked");
+
+    let events = download(&server.url("/setup.exe"), &folder.0).await;
+    assert_eq!(server.ranges().len(), 8);
+    assert_eq!(std::fs::read(finished_path(&events)).unwrap(), body);
+    assert!(matches!(
+        events.last(),
+        Some(Event::Finished { marked: true, .. })
+    ));
+
+    let mut mark = finished_path(&events).as_os_str().to_owned();
+    mark.push(":Zone.Identifier");
+    assert_eq!(
+        std::fs::read_to_string(mark).unwrap(),
+        "[ZoneTransfer]\r\nZoneId=3\r\n"
+    );
+}
+
+#[tokio::test]
+async fn a_pasted_checksum_is_compared_with_the_file() {
+    let folder = Folder::new("checksum");
+    let path = folder.0.join("abc.txt");
+    std::fs::write(&path, "abc").unwrap();
+
+    // The published digests of "abc", as download pages and tools print them.
+    for pasted in [
+        "900150983cd24fb0d6963f7d28e17f72",
+        "  A9993E364706816ABA3E25717850C26C9CD0D89D\n",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  abc.txt",
+        "SHA256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha512:ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    ] {
+        assert_eq!(zipdm_engine::verify(&path, pasted).await, Ok(true), "{pasted}");
+    }
+}
+
+#[tokio::test]
+async fn a_mismatch_is_reported_and_the_file_is_kept() {
+    let folder = Folder::new("mismatch");
+    let path = folder.0.join("abc.txt");
+    std::fs::write(&path, "abd").unwrap();
+
+    let result = zipdm_engine::verify(&path, "900150983cd24fb0d6963f7d28e17f72").await;
+
+    assert_eq!(result, Ok(false));
+    assert_eq!(std::fs::read(&path).unwrap(), b"abd");
+}
+
+#[tokio::test]
+async fn an_ambiguous_paste_is_refused_rather_than_called_a_mismatch() {
+    let path = std::path::Path::new("unused");
+    let list = format!("{}  a.iso\n{}  b.iso", "0".repeat(64), "1".repeat(64));
+    for (pasted, expected) in [
+        (list, "Paste only"),
+        (format!("SHA3-256: {}", "0".repeat(64)), "SHA-3 and BLAKE"),
+    ] {
+        let error = zipdm_engine::verify(path, &pasted).await.unwrap_err();
+        assert!(error.starts_with(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn text_that_isnt_a_checksum_and_a_missing_file_are_explained() {
+    let folder = Folder::new("not-a-checksum");
+    let path = folder.0.join("gone");
+
+    for pasted in ["", "hello", "abc123", &"g".repeat(64)] {
+        let error = zipdm_engine::verify(&path, pasted).await.unwrap_err();
+        assert!(error.starts_with("That isn't an MD5"), "{error}");
+    }
+    let error = zipdm_engine::verify(&path, &"0".repeat(64)).await.unwrap_err();
+    assert!(error.starts_with("Couldn't read the file:"), "{error}");
+}
+
+#[tokio::test]
+async fn counts_a_split_download_as_one_running_until_it_ends() {
+    let release = Arc::new(Notify::new());
+    let reply = Reply::ok(content(80_003))
+        .parts(Parts::Honest)
+        .hold_halfway(release.clone());
     let server = Server::start(vec![("/file", reply)]).await;
     let folder = Folder::new("running");
     let (engine, mut events) = Engine::new();
@@ -404,7 +624,15 @@ async fn counts_a_download_as_running_until_it_ends() {
     engine.add(&server.url("/file"), folder.0.clone()).unwrap();
     assert_eq!(engine.running(), 1);
 
-    release.notify_one();
+    // Every held stream needs its own release.
+    let releasing = tokio::spawn(async move {
+        loop {
+            release.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
     while !matches!(next(&mut events).await, Event::Finished { .. }) {}
+    releasing.abort();
     assert_eq!(engine.running(), 0);
+    assert_eq!(sorted_ranges(&server).len(), 8);
 }

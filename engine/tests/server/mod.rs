@@ -1,7 +1,7 @@
 //! A local HTTP server that can be told to misbehave.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +19,26 @@ pub struct Reply {
     hold: Option<Arc<Notify>>,
     /// Close the connection without answering at all.
     hang_up: bool,
+    /// How a request for part of the file is treated. `None` ignores it and sends the whole file.
+    parts: Option<Parts>,
+}
+
+/// What a server that serves parts does with requests that don't start at the beginning.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Parts {
+    Honest,
+    /// Sends the whole file with a 200.
+    Ignored,
+    /// Refuses them, like a server that limits connections.
+    Refused,
+    /// Answers 206 with a range other than the one asked for.
+    WrongRange,
+    /// Answers 206 with the right range of a newer version of the file.
+    Changed,
+    /// Never answers them.
+    Queued,
+    /// Answers 400 to any request with a range, the first one included.
+    Rejected,
 }
 
 #[derive(Clone, PartialEq)]
@@ -41,7 +61,13 @@ impl Reply {
             cut_after: None,
             hold: None,
             hang_up: false,
+            parts: None,
         }
+    }
+
+    pub fn parts(mut self, parts: Parts) -> Reply {
+        self.parts = Some(parts);
+        self
     }
 
     pub fn hang_up() -> Reply {
@@ -74,7 +100,11 @@ impl Reply {
 
 pub struct Server {
     address: String,
+    ranges: Ranges,
 }
+
+/// The `Range` header of every request, empty when there was none.
+type Ranges = Arc<Mutex<Vec<String>>>;
 
 impl Server {
     pub async fn start(routes: Vec<(&str, Reply)>) -> Server {
@@ -82,12 +112,18 @@ impl Server {
         let routes = Arc::new(routes);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
+        let ranges = Ranges::default();
+        let seen = ranges.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(serve(socket, routes.clone()));
+                tokio::spawn(serve(socket, routes.clone(), seen.clone()));
             }
         });
-        Server { address }
+        Server { address, ranges }
+    }
+
+    pub fn ranges(&self) -> Vec<String> {
+        self.ranges.lock().unwrap().clone()
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -95,7 +131,7 @@ impl Server {
     }
 }
 
-async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>) {
+async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>, ranges: Ranges) {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -106,13 +142,63 @@ async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>) {
     }
     let request = String::from_utf8_lossy(&request);
     let path = request.split_whitespace().nth(1).unwrap_or("");
-    let reply = routes
+    let range = request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap_or_default();
+    ranges.lock().unwrap().push(range.clone());
+    let mut reply = routes
         .get(path)
         .cloned()
         .unwrap_or_else(|| Reply::status("404 Not Found", Vec::new()));
+    if let Some(parts) = reply.parts {
+        reply = part(reply, parts, &range);
+    }
+    if reply.parts == Some(Parts::Queued) && !(range.is_empty() || range.starts_with("bytes=0-")) {
+        std::future::pending::<()>().await;
+    }
     if !reply.hang_up {
         let _ = send(&mut socket, reply).await;
     }
+}
+
+/// Turns a whole-file reply into the answer to `range`.
+fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
+    reply.parts = Some(parts);
+    let Some((from, to)) = range.strip_prefix("bytes=").and_then(|r| r.split_once('-')) else {
+        return reply;
+    };
+    if parts == Parts::Rejected {
+        return Reply::status("400 Bad Request", Vec::new());
+    }
+    let total = reply.body.len();
+    let from: usize = from.parse().unwrap();
+    let to: usize = to.parse().unwrap_or(total.saturating_sub(1));
+    let mut version = 1;
+    if from > 0 {
+        match parts {
+            Parts::Ignored => return reply.header("ETag: \"1\""),
+            Parts::Refused => return Reply::status("503 Service Unavailable", Vec::new()),
+            Parts::Changed => {
+                version = 2;
+                reply.body.iter_mut().for_each(|b| *b = !*b);
+            }
+            Parts::Honest | Parts::WrongRange | Parts::Queued | Parts::Rejected => {}
+        }
+    }
+    if from >= total {
+        return Reply::status("416 Range Not Satisfiable", Vec::new());
+    }
+    let shift = usize::from(from > 0 && parts == Parts::WrongRange);
+    reply.body = reply.body[from - shift..=to - shift].to_vec();
+    reply.status = "206 Partial Content";
+    reply.header(&format!(
+        "Content-Range: bytes {}-{}/{total}\r\nETag: \"{version}\"",
+        from - shift,
+        to - shift
+    ))
 }
 
 async fn send(socket: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
