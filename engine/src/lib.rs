@@ -38,7 +38,7 @@ pub enum Event {
     Finished {
         id: u64,
         path: PathBuf,
-        /// False when the file couldn't be marked as from the internet, so Windows won't warn.
+        /// False when the file couldn't be marked as from the internet, so the system won't warn.
         marked: bool,
     },
     Failed {
@@ -436,9 +436,35 @@ async fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     stream.sync_all().await
 }
 
-#[cfg(not(windows))]
+/// Marks the file the way browsers do, so that Gatekeeper asks before it is first opened.
+#[cfg(target_os = "macos")]
+async fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs());
+    // Flags, time, who downloaded it, and an event id we have none of.
+    let value = format!("0081;{seconds:x};zipdm;");
+    // SAFETY: both strings are NUL-terminated and `value` outlives the call, which only reads them.
+    let failed = unsafe {
+        libc::setxattr(
+            name.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if failed != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    File::open(path).await?.sync_all().await
+}
+
+/// No mark on other systems, and saying so beats claiming one.
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn mark_from_internet(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn save_error(error: std::io::Error) -> String {

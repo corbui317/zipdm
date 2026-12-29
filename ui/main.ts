@@ -110,7 +110,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     bar.max = bar.value = 1;
     status.textContent = `Saved to ${payload.path}`;
     if (!payload.marked) {
-      status.textContent += ". Windows won't warn before opening it: it couldn't be marked as from the internet.";
+      status.textContent += ". Your computer won't warn before opening it: it couldn't be marked as from the internet.";
     }
     announce.textContent = status.textContent;
     status.after(checksumForm(name.textContent ?? "", payload.path));

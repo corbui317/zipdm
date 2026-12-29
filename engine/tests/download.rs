@@ -529,7 +529,7 @@ async fn speed_is_reported_and_falls_to_zero_when_the_download_stalls() {
     while !matches!(next(&mut events).await, Event::Finished { .. }) {}
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn a_finished_file_is_marked_as_from_the_internet() {
     // Large enough to arrive in several streams, so the mark is checked on a file put together that way.
@@ -546,12 +546,40 @@ async fn a_finished_file_is_marked_as_from_the_internet() {
         Some(Event::Finished { marked: true, .. })
     ));
 
-    let mut mark = finished_path(&events).as_os_str().to_owned();
-    mark.push(":Zone.Identifier");
-    assert_eq!(
-        std::fs::read_to_string(mark).unwrap(),
-        "[ZoneTransfer]\r\nZoneId=3\r\n"
-    );
+    #[cfg(windows)]
+    {
+        let mut mark = finished_path(&events).as_os_str().to_owned();
+        mark.push(":Zone.Identifier");
+        assert_eq!(
+            std::fs::read_to_string(mark).unwrap(),
+            "[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mark = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(finished_path(&events))
+            .output()
+            .unwrap();
+        let mark = String::from_utf8(mark.stdout).unwrap();
+        assert!(
+            mark.starts_with("0081;") && mark.contains(";zipdm;"),
+            "quarantine mark: {mark:?}"
+        );
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[tokio::test]
+async fn no_mark_is_claimed_where_none_can_be_added() {
+    let server = Server::start(vec![("/a.bin", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("unmarked");
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::Finished { marked: false, .. })
+    ));
 }
 
 #[tokio::test]

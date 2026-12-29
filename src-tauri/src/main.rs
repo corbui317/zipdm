@@ -31,7 +31,7 @@ async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
     Ok(find_update(&app).await?.map(|update| update.version))
 }
 
-/// Downloads the update, checks its signature, then closes zipdm to install it.
+/// Downloads the update, checks its signature, installs it and starts the new version.
 #[tauri::command]
 async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(), String> {
     // shortcut: downloads can't resume yet, so an update waits for them. Drop this once they can.
@@ -44,7 +44,9 @@ async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(),
     let installer = update.download(|_, _| {}, || {}).await.map_err(update_error)?;
     // One may have started while the update was downloading.
     idle()?;
-    update.install(installer).map_err(update_error)
+    update.install(installer).map_err(update_error)?;
+    // Windows never gets here: its installer closes zipdm and reopens it. A Mac has to do that itself.
+    app.restart()
 }
 
 // shortcut: trusts the path from our own page; look it up by download id once the engine keeps a list.
