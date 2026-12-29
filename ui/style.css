@@ -1,12 +1,11 @@
 :root { font: 14px system-ui, sans-serif; color-scheme: light dark; }
 body { margin: 16px; }
-body > form { display: flex; gap: 8px; }
+#settings { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 label { display: flex; align-items: center; gap: 4px; }
 #streams, #limit { flex: none; width: 4em; }
 input[type="checkbox"] { flex: none; }
 dialog label { margin-bottom: 12px; }
 label[hidden] { display: none; }
-body > label { width: fit-content; margin-top: 8px; }
 input { flex: 1; min-width: 0; font: inherit; padding: 6px 8px; }
 button { font: inherit; padding: 6px 16px; }
 [role="toolbar"] { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 8px; }
@@ -29,6 +28,14 @@ td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 8em; w
 #panel h3 { font-size: 1em; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
 dd { margin: 0; }
+#add { box-sizing: border-box; width: 32em; max-width: calc(100% - 2em); }
+#add h2 { margin-top: 0; font-size: 1.2em; }
+#add textarea { box-sizing: border-box; width: 100%; font: inherit; margin-top: 4px; resize: vertical; }
+#add dd { overflow-wrap: anywhere; }
+#one { display: contents; }
+#one[hidden] { display: none; }
+.buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+#add-error:empty, #found:empty, #status:empty { display: none; }
 #checksum form { display: flex; gap: 4px; margin-bottom: 4px; }
 #checksum { margin-bottom: 12px; }
 td:nth-child(4) { white-space: normal; min-width: 9em; }
@@ -38,11 +45,11 @@ dialog { max-width: 28em; }
 dialog p { overflow-wrap: anywhere; }
 #update { margin-bottom: 16px; }
 #error:empty { display: none; }
-#error, .failed { color: #c0392b; }
+#error, #add-error, .failed { color: #c0392b; }
 .matched { color: #1e8449; }
 /* Lighter, to stay readable on a dark background. */
 @media (prefers-color-scheme: dark) {
-  #error, .failed { color: #ff8a7a; }
+  #error, #add-error, .failed { color: #ff8a7a; }
   .matched { color: #5fd38d; }
 }
 #announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

@@ -4,25 +4,106 @@
 mod notify;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 use zipdm_engine::{Engine, Event};
+
+/// Whether copied links are to be offered.
+static WATCHING: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 async fn add(
     link: String,
+    folder: PathBuf,
+    now: bool,
     streams: usize,
-    app: AppHandle,
     engine: State<'_, Engine>,
-) -> Result<(u64, PathBuf), String> {
-    let folder = app
-        .path()
-        .download_dir()
-        .map_err(|e| format!("Couldn't find the Downloads folder: {e}."))?;
+) -> Result<u64, String> {
     engine.set_streams(streams);
-    Ok((engine.add(&link, folder.clone())?, folder))
+    if now {
+        engine.add_now(&link, folder)
+    } else {
+        engine.add(&link, folder)
+    }
+}
+
+#[tauri::command]
+fn downloads_folder(app: AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .download_dir()
+        .map_err(|e| format!("Couldn't find the Downloads folder: {e}."))
+}
+
+/// The folder the user picks, or none if they cancel.
+#[tauri::command]
+async fn pick_folder(current: PathBuf, window: tauri::Window) -> Option<PathBuf> {
+    let chosen = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_directory(current)
+        .blocking_pick_folder()?;
+    chosen.into_path().ok()
+}
+
+/// A link's file name and size, if the server says it.
+#[tauri::command]
+async fn probe(link: String, engine: State<'_, Engine>) -> Result<(String, Option<u64>), String> {
+    engine.probe(&link).await
+}
+
+#[tauri::command]
+async fn listed(links: Vec<String>, engine: State<'_, Engine>) -> Result<Vec<String>, String> {
+    Ok(engine.listed(links))
+}
+
+/// The copied text, or nothing if the clipboard holds no text.
+#[tauri::command]
+async fn clipboard() -> String {
+    read_clipboard()
+}
+
+fn read_clipboard() -> String {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn watch_clipboard(on: bool) {
+    WATCHING.store(on, Ordering::Relaxed);
+}
+
+/// Emits what is copied while watching is on. The clipboard isn't read otherwise.
+fn watch(app: AppHandle) {
+    std::thread::spawn(move || {
+        // None until watching has had a first look, so what was copied before isn't offered.
+        let mut last = None;
+        loop {
+            // shortcut: polls and compares text, so copying the same link twice running is offered once;
+            // use the system's change count if that matters.
+            std::thread::sleep(Duration::from_secs(1));
+            if !WATCHING.load(Ordering::Relaxed) {
+                last = None;
+                continue;
+            }
+            let text = read_clipboard();
+            if last.as_ref().is_some_and(|last| *last != text) {
+                let _ = app.emit("copied", &text);
+            }
+            last = Some(text);
+        }
+    });
+}
+
+#[tauri::command]
+fn bring_forward(app: AppHandle) {
+    show(&app);
 }
 
 /// The interface calls this once it is listening, so it hears about every saved download.
@@ -201,8 +282,16 @@ fn main() {
         // First, so a second copy hands over to the running one before doing anything else.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             add,
+            downloads_folder,
+            pick_folder,
+            probe,
+            listed,
+            clipboard,
+            watch_clipboard,
+            bring_forward,
             restore,
             pause,
             resume,
@@ -226,6 +315,7 @@ fn main() {
             let (engine, mut events) = Engine::new(app.path().app_data_dir()?.join("downloads"))?;
             app.manage(engine);
             tray(app)?;
+            watch(app.handle().clone());
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = events.recv().await {

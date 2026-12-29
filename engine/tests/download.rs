@@ -1946,3 +1946,44 @@ async fn a_finished_download_can_be_found_by_its_id() {
     assert_eq!(engine.finished_path(id), Some(folder.0.join("file.bin")));
     assert_eq!(engine.finished_path(id + 1), None);
 }
+
+#[tokio::test]
+async fn probe_gives_name_and_size_without_adding() {
+    let server = Server::start(vec![(
+        "/get",
+        Reply::ok(content(1_000)).header("Content-Disposition: attachment; filename=\"a.zip\""),
+    )])
+    .await;
+    let folder = Folder::new("probe");
+    let (engine, _events) = folder.engine();
+
+    let found = engine.probe(&server.url("/get")).await;
+
+    assert_eq!(found, Ok(("a.zip".to_string(), Some(1_000))));
+    assert!(engine.listed(vec![server.url("/get")]).is_empty());
+    assert!(engine.probe("ftp://x/a").await.is_err());
+}
+
+#[tokio::test]
+async fn a_link_already_added_is_listed() {
+    let server = Server::start(vec![("/a.bin", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("listed");
+    let (engine, _events) = folder.engine();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+
+    let asked = vec![format!(" {} ", server.url("/a.bin")), server.url("/b.bin")];
+
+    assert_eq!(engine.listed(asked.clone()), asked[..1]);
+}
+
+#[tokio::test]
+async fn add_now_starts_although_the_queue_is_stopped() {
+    let server = Server::start(vec![("/a.bin", Reply::ok(content(1_000)))]).await;
+    let folder = Folder::new("now");
+    let (engine, mut events) = folder.engine();
+    engine.stop_queue().unwrap();
+
+    engine.add_now(&server.url("/a.bin"), folder.0.clone()).unwrap();
+
+    while !matches!(next(&mut events).await, Event::Finished { .. }) {}
+}

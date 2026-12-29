@@ -203,6 +203,40 @@ impl Engine {
     /// Starts downloading `link` into `folder`. Must be called inside a Tokio runtime.
     /// A refused link is returned as the error; anything later arrives as an [`Event`].
     pub fn add(&self, link: &str, folder: PathBuf) -> Result<u64, String> {
+        self.insert(link, folder, false)
+    }
+
+    /// As [`Engine::add`], but starts straight away, even past the limit or with the queue stopped.
+    pub fn add_now(&self, link: &str, folder: PathBuf) -> Result<u64, String> {
+        self.insert(link, folder, true)
+    }
+
+    /// The name and size the server gives for `link`, without downloading it.
+    pub async fn probe(&self, link: &str) -> Result<(String, Option<u64>), String> {
+        let url = parse(link.trim())?;
+        match request(&self.client, url).await {
+            Ok((response, ranged)) => Ok((
+                name::from_response(&response),
+                ranged.or(response.content_length()),
+            )),
+            Err(Error::Lost(message) | Error::Failed(message)) => Err(message),
+            Err(Error::Changed) => Err(LOST.to_string()),
+        }
+    }
+
+    /// Those of `links` that are already listed.
+    pub fn listed(&self, links: Vec<String>) -> Vec<String> {
+        let listed: std::collections::HashSet<_> = record::load_all(&self.state)
+            .iter()
+            .filter_map(|(_, record)| parse(&record.link).ok())
+            .collect();
+        links
+            .into_iter()
+            .filter(|link| parse(link.trim()).is_ok_and(|url| listed.contains(&url)))
+            .collect()
+    }
+
+    fn insert(&self, link: &str, folder: PathBuf, now: bool) -> Result<u64, String> {
         let link = link.trim();
         parse(link)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -211,9 +245,10 @@ impl Engine {
             folder,
             streams: self.streams.load(Ordering::Relaxed),
             paused: false,
-            forced: false,
+            forced: now,
             held: false,
-            running: false,
+            // Takes its place in `spawn`, as one that was running does.
+            running: now,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
             error: None,
@@ -864,17 +899,7 @@ impl Download {
         };
         let url = parse(&link)?;
         let client = &self.client;
-        // Asking for "everything from 0" shows whether the server can send parts, without a second request.
-        let mut response = get(client, url.clone(), Some("bytes=0-".to_string())).await?;
-        let ranged = whole_range(&response);
-        // Some servers can't answer that, or refuse it, or the file is empty. Ask plainly instead.
-        if ranged.is_none() && response.status() != StatusCode::OK {
-            response = get(client, url, None).await?;
-            if response.status() != StatusCode::OK {
-                let status = response.status();
-                return Err(refused(status, format!("The server answered {status}.")));
-            }
-        }
+        let (response, ranged) = request(client, url).await?;
 
         let name = name::from_response(&response);
         if is_compressed(&response, &name) {
@@ -1309,6 +1334,22 @@ async fn finish(mut writers: JoinSet<Result<(), Error>>) -> Result<(), Error> {
         done.map_err(|_| "The download stopped unexpectedly.".to_string())??;
     }
     Ok(())
+}
+
+/// Asks for the whole file. The size is given only if the server can send it in parts.
+async fn request(client: &reqwest::Client, url: reqwest::Url) -> Result<(Response, Option<u64>), Error> {
+    // Asking for "everything from 0" shows whether the server can send parts, without a second request.
+    let mut response = get(client, url.clone(), Some("bytes=0-".to_string())).await?;
+    let ranged = whole_range(&response);
+    // Some servers can't answer that, or refuse it, or the file is empty. Ask plainly instead.
+    if ranged.is_none() && response.status() != StatusCode::OK {
+        response = get(client, url, None).await?;
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            return Err(refused(status, format!("The server answered {status}.")));
+        }
+    }
+    Ok((response, ranged))
 }
 
 async fn get(client: &reqwest::Client, url: reqwest::Url, range: Option<String>) -> Result<Response, Error> {

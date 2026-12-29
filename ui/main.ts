@@ -29,6 +29,7 @@ type NativeMenu = {
 
 import { pick as picked } from "./select.js";
 import { kindOf, type Kind } from "./filetype.js";
+import { linksIn } from "./links.js";
 
 // One 16x16 path per file type, mostly a page with a mark on it.
 const page = "M3 1h7l3 3v11H3zM4.5 2.5v11h7V5H9V2.5z";
@@ -41,8 +42,6 @@ const icons: Record<Kind, string> = {
   other: page,
 };
 
-const form = document.querySelector("form")!;
-const input = document.querySelector("input")!;
 const streams = document.querySelector<HTMLInputElement>("#streams")!;
 const limit = document.querySelector<HTMLInputElement>("#limit")!;
 const error = document.querySelector("#error")!;
@@ -238,13 +237,14 @@ const trashBox = trashOption.querySelector("input")!;
 const bin = navigator.userAgent.includes("Mac") ? "Trash" : "Recycle Bin";
 
 // Not `confirm()`: the Mac webview never shows it and answers no. `option` words an unticked box.
-function ask(question: string, action: string, option = "") {
+function ask(question: string, action: string, option = "", refuse = "Cancel") {
   if (dialog.open) return Promise.resolve(false);
   trashBox.checked = false;
   trashOption.hidden = !option;
   trashOption.querySelector("span")!.textContent = option;
   dialog.querySelector("p")!.textContent = question;
   dialog.querySelector("#confirm")!.textContent = action;
+  dialog.querySelector("#refuse")!.textContent = refuse;
   dialog.returnValue = "";
   dialog.showModal();
   return new Promise<boolean>((answer) =>
@@ -447,8 +447,143 @@ function clearFinished() {
   for (const [id] of [...rows].filter(isFinished)) void __TAURI__.core.invoke("remove", { id });
 }
 
+const adder = document.querySelector<HTMLDialogElement>("#add")!;
+const linkBox = adder.querySelector("textarea")!;
+const found = adder.querySelector("#found")!;
+const one = adder.querySelector<HTMLElement>("#one")!;
+const [fileName, fileSize] = Array.from(one.querySelectorAll("dd"));
+const folderText = adder.querySelector("#folder")!;
+const addError = adder.querySelector("#add-error")!;
+const addQueue = adder.querySelector<HTMLButtonElement>("#add-queue")!;
+const addNow = adder.querySelector<HTMLButtonElement>("#add-now")!;
+const status = document.querySelector("#status")!;
+
+let folder = "";
+// The link the window has asked the server about.
+let probed = "";
+let probeSoon: number | undefined;
+let adding = false;
+
+// Brings the window up to date with what is in the box.
+function readLinks() {
+  const links = linksIn(linkBox.value);
+  const many = links.length > 1;
+  found.textContent = many ? `${links.length} links` : !links.length && linkBox.value.trim() ? "No links found." : "";
+  one.hidden = links.length !== 1;
+  addNow.hidden = many;
+  addQueue.textContent = many ? "Add all to queue" : "Add to queue";
+  for (const button of [addQueue, addNow]) button.setAttribute("aria-disabled", String(!links.length));
+  addError.textContent = "";
+  const link = links.length === 1 ? links[0] : "";
+  if (link === probed) return;
+  probed = link;
+  clearTimeout(probeSoon);
+  if (!link) return;
+  fileName.textContent = fileSize.textContent = "Checking…";
+  // Not for every letter of a link being typed.
+  probeSoon = setTimeout(async () => {
+    let answer: [string, number | null] | string;
+    try {
+      answer = await __TAURI__.core.invoke<[string, number | null]>("probe", { link });
+    } catch (refused) {
+      answer = String(refused);
+    }
+    // The box has moved on.
+    if (link !== probed) return;
+    if (typeof answer === "string") {
+      fileName.textContent = fileSize.textContent = "Not known";
+      addError.textContent = answer;
+    } else {
+      fileName.textContent = answer[0];
+      fileSize.textContent = answer[1] === null ? "Not known" : size(answer[1]);
+    }
+  }, 400);
+}
+linkBox.addEventListener("input", readLinks);
+
+function offerLinks(links: string[]) {
+  if (!links.length || linkBox.value) return;
+  linkBox.value = links.join("\n");
+  // So that typing or pasting replaces the offer.
+  linkBox.select();
+  readLinks();
+}
+
+async function openAdd(copied?: string[]) {
+  if (adder.open || dialog.open || panel.open) return;
+  linkBox.value = status.textContent = "";
+  readLinks();
+  folderText.textContent = folder = "";
+  adder.showModal();
+  try {
+    folder = await __TAURI__.core.invoke<string>("downloads_folder", {});
+    folderText.textContent = folder;
+    offerLinks(copied ?? linksIn(await __TAURI__.core.invoke<string>("clipboard", {})));
+  } catch (refused) {
+    addError.textContent = String(refused);
+  }
+}
+
+async function addLinks(now: boolean) {
+  let links = linksIn(linkBox.value);
+  if (!links.length || !folder || adding) return;
+  adding = true;
+  try {
+    const known = await __TAURI__.core.invoke<string[]>("listed", { links });
+    let skipped = 0;
+    if (known.length) {
+      const single = links.length === 1;
+      const question = single
+        ? "That link is already in the list. Add it again?"
+        : `${known.length} of these ${links.length} links ${known.length === 1 ? "is" : "are"} already in the list.`;
+      if (!(await ask(question, single ? "Add again" : "Add them again", "", single ? "Cancel" : "Skip them"))) {
+        // Escape backs out of the whole thing; only the button skips.
+        if (single || dialog.returnValue !== "cancel") return;
+        links = links.filter((link) => !known.includes(link));
+        skipped = known.length;
+      }
+    }
+    let added = 0;
+    const refusals: string[] = [];
+    for (const link of links) {
+      try {
+        const args = { link, folder, now, streams: streams.valueAsNumber || 8 };
+        const id = await __TAURI__.core.invoke<number>("add", args);
+        const made = row(id);
+        made.name.textContent ||= link;
+        // One that fails before the server answers is never "started".
+        made.link ||= link;
+        made.location ||= folder;
+        added++;
+      } catch (refused) {
+        refusals.push(String(refused));
+      }
+    }
+    if (!added && refusals.length) {
+      addError.textContent = refusals[0];
+      return;
+    }
+    adder.close();
+    error.textContent = refusals.join(" ");
+    status.textContent = `${added} ${added === 1 ? "link" : "links"} added${skipped ? `, ${skipped} already listed` : ""}`;
+  } catch (refused) {
+    addError.textContent = String(refused);
+  } finally {
+    adding = false;
+  }
+}
+
+addQueue.addEventListener("click", () => void addLinks(false));
+addNow.addEventListener("click", () => void addLinks(true));
+adder.querySelector("#cancel-add")!.addEventListener("click", () => adder.close());
+adder.querySelector("#change-folder")!.addEventListener("click", async () => {
+  const chosen = await __TAURI__.core.invoke<string | null>("pick_folder", { current: folder });
+  if (chosen) folderText.textContent = folder = chosen;
+});
+
 // One entry for each button and menu item.
 const actions = {
+  "add-url": { label: "Add URL", can: () => true, run: () => openAdd() },
   open: { label: "Open", can: canOpen, run: () => open("open_file") },
   "show-in-folder": { label: "Show in folder", can: canOpen, run: () => open("show_in_folder") },
   resume: { label: "Resume", can: () => selected().some(canResume), run: resume },
@@ -701,23 +836,21 @@ limit.addEventListener("change", async () => {
   }
 });
 
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const link = input.value.trim();
-  if (!link) return;
-  error.textContent = "";
-  try {
-    const args = { link, streams: streams.valueAsNumber };
-    const [id, folder] = await __TAURI__.core.invoke<[number, string]>("add", args);
-    const made = row(id);
-    made.name.textContent ||= link;
-    // One that fails before the server answers is never "started".
-    made.link ||= link;
-    made.location ||= folder;
-    input.value = "";
-  } catch (refused) {
-    error.textContent = String(refused);
-  }
+// Off until ticked: nothing reads the clipboard in the background before that.
+const watching = document.querySelector<HTMLInputElement>("#watch")!;
+await __TAURI__.event.listen<string>("copied", async ({ payload }) => {
+  const links = linksIn(payload);
+  // Copying from the details panel, or while a question is up, isn't asking to add.
+  if (!links.length || dialog.open || panel.open) return;
+  await __TAURI__.core.invoke("bring_forward", {});
+  if (adder.open) offerLinks(links);
+  else await openAdd(links);
+});
+watching.checked = localStorage.getItem("watch-clipboard") === "on";
+if (watching.checked) void __TAURI__.core.invoke("watch_clipboard", { on: true });
+watching.addEventListener("change", () => {
+  localStorage.setItem("watch-clipboard", watching.checked ? "on" : "off");
+  void __TAURI__.core.invoke("watch_clipboard", { on: watching.checked });
 });
 
 // Nothing installs until the user presses the button.

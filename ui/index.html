@@ -13,16 +13,17 @@
       <button type="button" id="install">Install and restart</button>
       <button type="button" id="later">Later</button>
     </div>
-    <form>
-      <input type="text" aria-label="Link to download" placeholder="Paste a link" autofocus autocomplete="off" />
+    <div id="settings">
       <label>Streams <input id="streams" type="number" min="1" max="32" value="8" required /></label>
       <label>Files at once <input id="limit" type="number" min="1" max="32" value="3" /></label>
-      <button>Download</button>
-    </form>
-    <label><input id="notify" type="checkbox" checked /> Notify when downloads finish</label>
+      <label><input id="notify" type="checkbox" checked /> Notify when downloads finish</label>
+      <label><input id="watch" type="checkbox" /> Watch the clipboard for links</label>
+    </div>
     <p id="error" role="alert"></p>
+    <p id="status" role="status"></p>
     <div id="announce" role="log"></div>
     <div role="toolbar" aria-label="Download actions">
+      <button type="button" id="add-url"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 2h2v5h5v2H9v5H7V9H2V7h5z" /></svg>Add URL</button>
       <button type="button" id="open" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h5v1.5H3.5v9h9V9H14v5H2zM9 2h5v5h-1.5V4.6L8 9 7 8l4.4-4.5H9z" /></svg>Open</button>
       <button type="button" id="show-in-folder" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3h5l1.5 2H15v8H1z" /></svg>Show in folder</button>
       <button type="button" id="resume" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2l10 6-10 6z" /></svg>Resume</button>
@@ -51,11 +52,31 @@
         <tbody></tbody>
       </table>
     </div>
+    <dialog id="add" aria-labelledby="add-title">
+      <h2 id="add-title">Add URL</h2>
+      <label for="links">Link, or many links</label>
+      <textarea id="links" rows="4" spellcheck="false" autofocus></textarea>
+      <p id="found" role="status"></p>
+      <dl>
+        <div id="one">
+          <dt>Name</dt><dd></dd>
+          <dt>Size</dt><dd></dd>
+        </div>
+        <dt>Folder</dt><dd><span id="folder"></span> <button type="button" id="change-folder">Change…</button></dd>
+        <dt>Queue</dt><dd>Main</dd>
+      </dl>
+      <p id="add-error" role="alert"></p>
+      <div class="buttons">
+        <button type="button" id="cancel-add">Cancel</button>
+        <button type="button" id="add-queue">Add to queue</button>
+        <button type="button" id="add-now">Download now</button>
+      </div>
+    </dialog>
     <dialog aria-labelledby="question" id="ask">
       <form method="dialog">
         <p id="question"></p>
         <label hidden><input type="checkbox" /><span></span></label>
-        <button value="cancel" autofocus>Cancel</button>
+        <button value="cancel" id="refuse" autofocus>Cancel</button>
         <button value="ok" id="confirm"></button>
       </form>
     </dialog>
