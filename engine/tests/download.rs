@@ -1464,3 +1464,21 @@ async fn a_finished_file_goes_to_the_trash_only_when_asked_and_only_if_it_is_sti
     engine.remove(id);
     assert_eq!(next(&mut events).await, Event::Removed { id });
 }
+
+/// Open and Show in folder ask the engine where a download went, so no path comes from the page.
+#[tokio::test]
+async fn a_finished_download_can_be_found_by_its_id() {
+    let server = Server::start(vec![("/file.bin", Reply::ok(content(100)))]).await;
+    let folder = Folder::new("found");
+    let (engine, mut events) = folder.engine();
+
+    let id = engine.add(&server.url("/file.bin"), folder.0.clone()).unwrap();
+    assert_eq!(engine.finished_path(id), None);
+    let mut seen = Vec::new();
+    while !seen.last().is_some_and(finished) {
+        seen.push(next(&mut events).await);
+    }
+
+    assert_eq!(engine.finished_path(id), Some(folder.0.join("file.bin")));
+    assert_eq!(engine.finished_path(id + 1), None);
+}
