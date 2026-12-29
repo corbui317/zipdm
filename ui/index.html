@@ -18,9 +18,12 @@
       <label>Streams <input id="streams" type="number" min="1" max="32" value="8" required /></label>
       <button>Download</button>
     </form>
+    <label><input id="notify" type="checkbox" checked /> Notify when downloads finish</label>
     <p id="error" role="alert"></p>
     <div id="announce" role="log"></div>
     <div role="toolbar" aria-label="Download actions">
+      <button type="button" id="open" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h5v1.5H3.5v9h9V9H14v5H2zM9 2h5v5h-1.5V4.6L8 9 7 8l4.4-4.5H9z" /></svg>Open</button>
+      <button type="button" id="show-in-folder" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3h5l1.5 2H15v8H1z" /></svg>Show in folder</button>
       <button type="button" id="resume" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2l10 6-10 6z" /></svg>Resume</button>
       <button type="button" id="stop" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h10v10H3z" /></svg>Stop</button>
       <button type="button" id="stop-all" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4h8v8H1zM11 4h1.5v8H11zM13.5 4H15v8h-1.5z" /></svg>Stop all</button>

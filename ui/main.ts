@@ -360,6 +360,19 @@ function drop(id: number) {
 }
 
 const isFinished = ([, row]: [number, Row]) => row.status === "Finished";
+// Open and Show in folder act on one finished download.
+const canOpen = () => selected().length === 1 && selected().some(isFinished);
+
+async function open(command: "open_file" | "show_in_folder") {
+  if (!canOpen()) return;
+  const [id, row] = selected()[0];
+  error.textContent = "";
+  try {
+    await __TAURI__.core.invoke(command, { id });
+  } catch (refused) {
+    error.textContent = `${row.name.textContent}: ${refused}`;
+  }
+}
 
 async function remove() {
   const chosen = selected();
@@ -407,6 +420,8 @@ function clearFinished() {
 
 // One entry for each button and menu item.
 const actions = {
+  open: { label: "Open", can: canOpen, run: () => open("open_file") },
+  "show-in-folder": { label: "Show in folder", can: canOpen, run: () => open("show_in_folder") },
   resume: { label: "Resume", can: () => selected().some(canResume), run: resume },
   stop: { label: "Stop", can: () => selected().some(canStop), run: () => stop(selected) },
   "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows]) },
@@ -606,6 +621,31 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     announce(`${name.textContent}: failed: ${payload.message}`);
   }
   if (payload.id === shown) showDetails();
+});
+
+// A click on a notification: the window is already coming forward.
+await __TAURI__.event.listen<number[]>("reveal", ({ payload }) => {
+  const found = payload.flatMap((id) => rows.get(id)?.tr ?? []);
+  // A question on screen is about the rows already selected.
+  if (!found.length || dialog.open) return;
+  if (panel.open) panel.close();
+  anchor = found[0];
+  for (const tr of allRows()) tr.setAttribute("aria-selected", String(found.includes(tr)));
+  found[0].scrollIntoView({ block: "nearest" });
+  found[0].focus();
+  refresh();
+});
+
+const notify = document.querySelector<HTMLInputElement>("#notify")!;
+__TAURI__.core.invoke<boolean>("notifications", {}).then((on) => (notify.checked = on)).catch(console.warn);
+notify.addEventListener("change", async () => {
+  error.textContent = "";
+  try {
+    await __TAURI__.core.invoke("set_notifications", { on: notify.checked });
+  } catch (refused) {
+    notify.checked = !notify.checked;
+    error.textContent = String(refused);
+  }
 });
 
 await __TAURI__.core.invoke("restore", {});

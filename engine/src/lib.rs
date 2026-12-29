@@ -227,6 +227,11 @@ impl Engine {
         self.send(id, Command::Remove);
     }
 
+    /// Where a finished download's file went. `None` for one that hasn't finished or isn't listed.
+    pub fn finished_path(&self, id: u64) -> Option<PathBuf> {
+        Some(record::load(&record::path(&self.state, id))?.finished?.0)
+    }
+
     /// Moves a finished download's file to the Recycle Bin or Trash, never deleting it outright. The
     /// download stays listed until `remove`. False when the file is no longer there.
     pub async fn trash(&self, id: u64) -> Result<bool, String> {
