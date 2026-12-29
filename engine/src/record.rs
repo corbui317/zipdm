@@ -39,6 +39,15 @@ pub struct Part {
     pub done: u64,
 }
 
+impl Part {
+    /// The bytes written, and how many there are to write, if the end is known.
+    pub fn progress(&self, total: Option<u64>) -> (u64, Option<u64>) {
+        // A server that sends no parts leaves the end open, though it may have said the size.
+        let end = Some(self.end).filter(|&end| end != u64::MAX).or(total);
+        (self.done, end.map(|end| end.saturating_sub(self.start)))
+    }
+}
+
 impl Record {
     pub fn downloaded(&self) -> u64 {
         self.parts.iter().map(|part| part.done).sum()

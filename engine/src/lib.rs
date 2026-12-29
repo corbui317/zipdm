@@ -34,6 +34,9 @@ pub enum Event {
         resumable: bool,
         /// Seconds since 1970; 0 when unknown.
         added: u64,
+        link: String,
+        /// Where the file is being saved.
+        folder: PathBuf,
     },
     Progress {
         id: u64,
@@ -41,6 +44,8 @@ pub enum Event {
         total: Option<u64>,
         /// Bytes a second, over the last couple of seconds.
         speed: u64,
+        /// For each stream, the bytes it has and how many it is to fetch, if that is known.
+        streams: Vec<(u64, Option<u64>)>,
     },
     Paused {
         id: u64,
@@ -705,15 +710,12 @@ impl Download {
             resumable: record.resumable,
             added: record.added,
             total: record.total,
-            name: record.name.unwrap_or(record.link),
+            name: record.name.unwrap_or_else(|| record.link.clone()),
+            link: record.link,
+            folder: record.folder,
         });
         if downloaded > 0 {
-            self.emit(Event::Progress {
-                id: self.id,
-                downloaded,
-                total: record.total,
-                speed: 0,
-            });
+            self.progress(downloaded, 0);
         }
     }
 
@@ -731,12 +733,21 @@ impl Download {
     }
 
     fn progress(&self, downloaded: u64, speed: u64) {
-        let total = self.record.lock().unwrap().total;
+        let (total, streams) = {
+            let record = self.record.lock().unwrap();
+            let streams = record
+                .parts
+                .iter()
+                .map(|part| part.progress(record.total))
+                .collect();
+            (record.total, streams)
+        };
         self.emit(Event::Progress {
             id: self.id,
             downloaded,
             total,
             speed,
+            streams,
         });
     }
 
