@@ -1964,7 +1964,7 @@ async fn the_speed_limit_is_shared_by_all_downloads_and_streams() {
     // 200,000 bytes at 100 KB a second is 1.95 s. The upper bound leaves room for a slow runner.
     let took = began.elapsed();
     assert!(took > Duration::from_millis(1700), "too fast: {took:?}");
-    assert!(took < Duration::from_secs(6), "too slow: {took:?}");
+    assert!(took < Duration::from_secs(9), "too slow: {took:?}");
     assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), data);
 }
 

@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
 
+const MAX_KB: u64 = 1 << 30;
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Settings {
     on: bool,
@@ -13,6 +15,9 @@ struct Settings {
     kb: u64,
 }
 
+/// shortcut: paces what is read, so each open connection can still fill its socket buffers, and many
+/// streams at a low limit may be dropped by the server as too slow; open fewer connections while
+/// limited (reqwest can't shrink the buffers) if calls still stutter or downloads keep reconnecting.
 pub struct Throttle {
     path: PathBuf,
     settings: Mutex<Settings>,
@@ -23,10 +28,11 @@ pub struct Throttle {
 
 impl Throttle {
     pub fn load(path: PathBuf) -> Throttle {
-        let settings = std::fs::read(&path)
+        let mut settings: Settings = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or(Settings { on: false, kb: 1024 });
+        settings.kb = settings.kb.clamp(1, MAX_KB);
         Throttle {
             path,
             settings: Mutex::new(settings),
@@ -46,14 +52,14 @@ impl Throttle {
         let mut settings = self.settings.lock().unwrap();
         *settings = Settings {
             on,
-            kb: kb.clamp(1, 1 << 30),
+            kb: kb.clamp(1, MAX_KB),
         };
         crate::record::replace(&self.path, &serde_json::to_vec(&*settings)?)
     }
 
     fn rate(&self) -> Option<u64> {
         let (on, kb) = self.get();
-        on.then_some(kb.max(1) * 1024)
+        on.then_some(kb * 1024)
     }
 
     /// The most to ask for at once: small enough that many streams each get a turn every few seconds.

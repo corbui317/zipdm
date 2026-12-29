@@ -467,11 +467,15 @@ function openSpeedLimit() {
   speed.showModal();
 }
 
+// Not a submit button, so that Enter means OK.
+speed.querySelector('button[type="button"]')!.addEventListener("click", () => speed.close());
+
 speed.addEventListener("close", async () => {
   if (speed.returnValue !== "ok") return;
   error.textContent = "";
   // On or off even if it couldn't be saved.
-  [limitOn, limitKb] = [speedOn.checked, speedKb.valueAsNumber];
+  // An emptied box keeps the number it had.
+  [limitOn, limitKb] = [speedOn.checked, speedKb.valueAsNumber || limitKb];
   showSpeedLimit();
   try {
     await __TAURI__.core.invoke("set_speed_limit", { on: limitOn, kb: limitKb });
