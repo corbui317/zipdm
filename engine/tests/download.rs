@@ -335,6 +335,46 @@ async fn a_dropped_connection_that_cant_resume_is_fetched_again_from_the_start()
 }
 
 #[tokio::test]
+async fn a_retry_that_cant_resume_asks_before_taking_a_different_file() {
+    let old = content(100_000);
+    let reply = Reply::ok(old).header("ETag: \"a\"").cut_after(40_000);
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("cut-changed");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    until(&mut events, retrying).await;
+    let new = content(60_000);
+    server.replace("/a.bin", Reply::ok(new.clone()).header("ETag: \"b\""));
+
+    until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+    // Trying again asks again.
+    engine.resume(id);
+    until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+
+    engine.start_over(id);
+    let seen = until(&mut events, finished).await;
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), new);
+    assert_eq!(folder.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn a_download_that_has_retried_is_never_thrown_away() {
+    let reply = Reply::ok(content(100_000)).cut_after(40_000);
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("kept");
+    let (engine, mut events) = folder.engine();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    until(&mut events, retrying).await;
+    server.replace("/a.bin", Reply::status("404 Not Found", Vec::new()));
+
+    until(&mut events, |e| {
+        matches!(e, Event::Failed { resumable: true, .. })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_unreachable_server_is_explained() {
     let folder = Folder::new("unreachable");
 

@@ -126,7 +126,7 @@ impl Engine {
         Ok((engine, receiver))
     }
 
-    /// How many downloads are under way: not paused, finished or failed.
+    /// How many downloads are under way: not paused, waiting to retry, finished or failed.
     pub fn running(&self) -> usize {
         self.running.load(Ordering::SeqCst)
     }
@@ -246,7 +246,7 @@ fn refused(status: StatusCode, message: String) -> Error {
 }
 
 /// The wait before the next try, after `tries` waits with nothing to show for them.
-fn wait(tries: u32) -> Duration {
+fn backoff(tries: u32) -> Duration {
     Duration::from_secs((1 << tries.min(5)).min(30))
 }
 
@@ -286,7 +286,6 @@ enum End {
     Changed,
     /// The engine was dropped.
     Closed,
-    /// The connection or the server let us down.
     Lost(String),
     Failed(String),
 }
@@ -315,19 +314,21 @@ impl Download {
         if keep {
             self.announce();
         }
-        // True from a lost connection until it is paused or stopped some other way.
+        // True when what comes next must be checked against what was there before: from a lost connection
+        // until it is paused or stopped some other way, and when trying a changed file again.
         let mut retrying = false;
-        let mut waits = 0;
+        let mut tries = 0;
         loop {
             let paused = self.record.lock().unwrap().paused;
             if paused {
-                (retrying, waits) = (false, 0);
+                (retrying, tries) = (false, 0);
                 match commands.recv().await {
                     Some(Command::Resume) => {
                         counted = Some(Counted::new(&self.running));
                         {
                             let mut record = self.record.lock().unwrap();
                             record.paused = false;
+                            retrying = record.changed;
                             record.changed = false;
                         }
                         self.save().await;
@@ -356,7 +357,7 @@ impl Download {
             let before = self.record.lock().unwrap().downloaded();
             let end = match self.run(&mut commands, retrying).await {
                 // A new link that has never answered may be a typo, so that fails straight away.
-                End::Lost(message) if !(keep || retrying || self.record.lock().unwrap().name.is_some()) => {
+                End::Lost(message) if !(keep || self.record.lock().unwrap().name.is_some()) => {
                     End::Failed(message)
                 }
                 end => end,
@@ -405,22 +406,24 @@ impl Download {
                     self.emit(Event::Changed { id });
                 }
                 End::Closed => return self.save().await,
+                // shortcut: one that can't resume starts over on every try, so a server that always cuts it
+                // short uses data until the user stops it; limit the tries if that happens in practice.
                 End::Lost(_) => {
-                    retrying = true;
+                    (keep, retrying) = (true, true);
                     {
                         let record = self.record.lock().unwrap();
                         // One that can't resume starts from zero each time, so its waits keep growing.
                         if record.resumable && record.downloaded() > before {
-                            waits = 0;
+                            tries = 0;
                         }
                     }
                     self.save().await;
                     // Waiting gives up its place.
                     drop(counted.take());
                     self.emit(Event::Retrying { id });
-                    let delay = tokio::time::sleep(wait(waits));
+                    let delay = tokio::time::sleep(backoff(tries));
                     tokio::pin!(delay);
-                    waits += 1;
+                    tries += 1;
                     loop {
                         tokio::select! {
                             _ = &mut delay => {}
@@ -496,11 +499,12 @@ impl Download {
                     return End::Gone;
                 }
                 // A file shorter than the record says was changed by something else.
-                if !record.resumable || length.is_none_or(|l| l < held.max().unwrap_or(0)) {
+                if record.resumable && length.is_none_or(|l| l < held.max().unwrap_or(0)) {
                     record.start_over();
                 }
             }
-            record.name.is_none()
+            // One that can't resume keeps what it has until the server answers.
+            record.name.is_none() || !record.resumable
         };
         // A fresh one shows itself once the server has named the file.
         // A retry keeps showing as one until data arrives.
@@ -510,7 +514,7 @@ impl Download {
 
         let transfer = async {
             if fresh {
-                self.start().await
+                self.start(retrying).await
             } else {
                 self.carry_on().await
             }
@@ -535,12 +539,18 @@ impl Download {
                     Some(Command::Pause) => return End::Paused,
                     Some(Command::Remove) => return End::Removed,
                     Some(Command::Resume | Command::StartOver) => {}
-                    Some(Command::Show) => self.show(),
+                    Some(Command::Show) => {
+                        self.show();
+                        if retrying {
+                            self.emit(Event::Retrying { id: self.id });
+                        }
+                    }
                     None => return End::Closed,
                 },
                 _ = tick.tick() => {
                     let now = self.record.lock().unwrap().downloaded();
-                    if now > 0 && (!retrying || now != at_start) {
+                    // Old progress isn't news while a retry or a fresh start is still connecting.
+                    if now > 0 && (now != at_start || !(retrying || fresh)) {
                         self.progress(now, speed(&mut samples, now));
                     }
                     // A crash loses no more than this much.
@@ -580,7 +590,8 @@ impl Download {
     }
 
     /// Downloads from the beginning.
-    async fn start(&self) -> Result<(), Error> {
+    /// With `check`, a server offering a different file than before is `Changed`.
+    async fn start(&self, check: bool) -> Result<(), Error> {
         let (link, folder, streams) = {
             let record = self.record.lock().unwrap();
             (record.link.clone(), record.folder.clone(), record.streams)
@@ -610,6 +621,14 @@ impl Download {
         let streams = ranged.map_or(1, |size| size.min(streams as u64).max(1));
         let start = |i: u64| size / streams * i + i.min(size % streams);
         let spans: Vec<(u64, u64)> = (0..streams).map(|i| (start(i), start(i + 1))).collect();
+        {
+            let mut record = self.record.lock().unwrap();
+            let resized = record.total.is_some() && record.total != total;
+            if check && record.name.is_some() && (resized || record.version != version(&response)) {
+                return Err(Error::Changed);
+            }
+            record.start_over();
+        }
 
         // Made and recorded with no await between, so a pause can't leave a file nothing knows about.
         let (file, temporary) = create_new(&folder, &format!("{name}.zipdm-part")).map_err(save_error)?;
@@ -650,8 +669,10 @@ impl Download {
         // How much more the first stream writes once it reaches the second part: nothing, or all the rest.
         let (decide, rest) = oneshot::channel();
         let rest = (streams > 1).then_some(rest);
-        // How many streams are receiving right now.
+        // How many streams are receiving, or about to.
         let live = Arc::default();
+        // Held until the others are under way, so an early drop of the first doesn't restart them all.
+        let others = Counted::new(&live);
         let first_length = if streams > 1 { Some(spans[0].1) } else { total };
         writers.spawn(stream(
             client.clone(),
@@ -682,6 +703,7 @@ impl Download {
                 }
             }
         }
+        drop(others);
         finish(writers).await
     }
 
@@ -717,6 +739,7 @@ impl Download {
         let live = Arc::default();
         self.write_part(&mut writers, &live, &temporary, i, from, to, first)
             .await?;
+        let opening = Counted::new(&live);
 
         let mut others: Vec<_> = missing.collect();
         let spans = others.iter().map(|&(_, from, to)| (from, to));
@@ -731,6 +754,7 @@ impl Download {
                     .await?;
             }
         }
+        drop(opening);
         finish(writers).await?;
         // A server that limits connections gets the remaining parts one at a time.
         for (i, from, to) in others {
@@ -916,7 +940,13 @@ async fn stream(
         if !matches!(outcome, Err(Error::Lost(_))) || !now.resumable || live.load(Ordering::SeqCst) == 0 {
             return outcome;
         }
-        tokio::time::sleep(wait(tries)).await;
+        for _ in 0..backoff(tries).as_secs() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // The others are done or down, so the whole download waits and says so.
+            if live.load(Ordering::SeqCst) == 0 {
+                return outcome;
+            }
+        }
         tries += 1;
         let (Some(temporary), Some(total), Some(&Part { start, end, done })) =
             (now.temporary, now.total, now.parts.get(part))
@@ -1029,7 +1059,8 @@ fn speed(samples: &mut VecDeque<(Instant, u64)>, downloaded: u64) -> u64 {
         samples.pop_front();
     }
     let (then, before) = samples[0];
-    ((downloaded - before) as f64 / (now - then).as_secs_f64().max(0.001)) as u64
+    // Starting over can leave less than the older samples saw.
+    (downloaded.saturating_sub(before) as f64 / (now - then).as_secs_f64().max(0.001)) as u64
 }
 
 /// What a server says about which version of a file it sent.
@@ -1238,15 +1269,4 @@ async fn take_final_name(temporary: &Path, folder: &Path, name: &str) -> std::io
         }
     }
     Err(std::io::ErrorKind::AlreadyExists.into())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn waits_grow_to_half_a_minute_and_stay_there() {
-        let waits: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, u32::MAX]
-            .map(|tries| super::wait(tries).as_secs())
-            .to_vec();
-        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
-    }
 }

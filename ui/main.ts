@@ -200,6 +200,8 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     announce.textContent = `${name.textContent}: paused`;
   } else if (payload.type === "retrying") {
     setStopped(current, false);
+    // Stop shows even without resume: its progress is lost already.
+    current.toggle.hidden = false;
     status.className = "";
     status.textContent = current.progress ? `Retrying — ${current.progress}` : "Retrying";
     announce.textContent = `${name.textContent}: retrying`;
