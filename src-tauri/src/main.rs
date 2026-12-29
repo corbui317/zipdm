@@ -53,7 +53,7 @@ async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
     Ok(find_update(&app).await?.map(|update| update.version))
 }
 
-/// Downloads the update, checks its signature, then closes zipdm to install it.
+/// Downloads the update, checks its signature, installs it and starts the new version.
 #[tauri::command]
 async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(), String> {
     // Restarting would interrupt what is downloading. Paused downloads are saved and stay paused.
@@ -66,7 +66,11 @@ async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(),
     let installer = update.download(|_, _| {}, || {}).await.map_err(update_error)?;
     // One may have started while the update was downloading.
     idle()?;
-    update.install(installer).map_err(update_error)
+    update.install(installer).map_err(update_error)?;
+    // Windows never gets here: its installer closes zipdm and reopens it. A Mac has to do that itself,
+    // but not over a download started while a password prompt held up the install.
+    idle().map_err(|_| "The update is installed. Restart zipdm when your downloads finish.")?;
+    app.restart()
 }
 
 // shortcut: trusts the path from our own page; look it up by download id once the engine keeps a list.
