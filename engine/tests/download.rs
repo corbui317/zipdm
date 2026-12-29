@@ -351,22 +351,76 @@ async fn a_refusal_from_the_server_is_explained_and_leaves_nothing_behind() {
 }
 
 #[tokio::test]
-async fn a_dropped_connection_fails_and_leaves_nothing_behind() {
-    for reply in [
-        Reply::ok(content(100_000)).cut_after(40_000),
-        Reply::ok(content(100_000)).unknown_size().cut_after(40_000),
+async fn a_dropped_connection_that_cant_resume_is_fetched_again_from_the_start() {
+    let body = content(100_000);
+    for cut in [
+        Reply::ok(body.clone()).cut_after(40_000),
+        Reply::ok(body.clone()).unknown_size().cut_after(40_000),
     ] {
-        let server = Server::start(vec![("/big.iso", reply)]).await;
+        let server = Server::start(vec![("/big.iso", cut)]).await;
         let folder = Folder::new("cut");
+        let (engine, mut events) = folder.engine();
+        engine.add(&server.url("/big.iso"), folder.0.clone()).unwrap();
+        until(&mut events, retrying).await;
+        server.replace("/big.iso", Reply::ok(body.clone()));
 
-        let events = download(&server.url("/big.iso"), &folder.0).await;
+        let seen = until(&mut events, finished).await;
 
-        assert_eq!(
-            failure(&events),
-            "The connection was lost before the file was complete."
-        );
-        assert_eq!(folder.names(), Vec::<String>::new());
+        assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+        assert_eq!(folder.names(), ["big.iso"]);
     }
+}
+
+#[tokio::test]
+async fn a_retry_that_cant_resume_asks_before_taking_a_different_file() {
+    let old = content(100_000);
+    let reply = Reply::ok(old).header("ETag: \"a\"").cut_after(40_000);
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("cut-changed");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    until(&mut events, retrying).await;
+    let new = content(60_000);
+    server.replace("/a.bin", Reply::ok(new.clone()).header("ETag: \"b\""));
+
+    until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+    // Trying again asks again.
+    engine.resume(id);
+    until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+
+    engine.start_over(id);
+    let seen = until(&mut events, finished).await;
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), new);
+    assert_eq!(folder.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn a_download_that_has_retried_is_never_thrown_away() {
+    let reply = Reply::ok(content(100_000)).cut_after(40_000);
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("kept");
+    let (engine, mut events) = folder.engine();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    let seen = until(&mut events, retrying).await;
+    let lost = "The connection was lost before the file was complete.";
+    assert!(
+        matches!(seen.last(), Some(Event::Retrying { message, .. }) if message == lost),
+        "{seen:?}"
+    );
+    quit(engine, events).await;
+    server.replace("/a.bin", Reply::status("404 Not Found", Vec::new()));
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    match next(&mut events).await {
+        Event::Started { error, .. } => assert_eq!(error.as_deref(), Some(lost)),
+        other => panic!("expected Started, got {other:?}"),
+    }
+
+    until(&mut events, |e| {
+        matches!(e, Event::Failed { resumable: true, .. })
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -549,47 +603,126 @@ async fn a_server_that_mishandles_parts_never_corrupts_the_file() {
 }
 
 #[tokio::test]
-async fn a_stream_that_drops_keeps_the_download_until_it_is_removed() {
-    let reply = Reply::ok(content(100_000)).parts(Parts::Honest).cut_after(5_000);
+async fn a_connection_cut_again_and_again_still_gives_the_exact_file() {
+    let body = content(100_000);
+    // Every answer stops short, so each of the eight parts takes three goes.
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).cut_after(5_000);
     let server = Server::start(vec![("/a.bin", reply)]).await;
-    let folder = Folder::new("stream-cut");
+    let folder = Folder::new("cut-again");
 
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+
+    assert!(events.iter().any(retrying), "{events:?}");
+    assert_eq!(std::fs::read(finished_path(&events)).unwrap(), body);
+    assert_eq!(folder.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn one_dropped_stream_doesnt_restart_the_others() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone())
+        .parts(Parts::Honest)
+        .slowly()
+        .cut_later_part_once(20_000);
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("one-stream");
     let (engine, mut events) = folder.engine();
+    engine.set_streams(2);
     engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
 
-    loop {
-        match next(&mut events).await {
-            Event::Failed {
-                message, resumable, ..
-            } => {
-                assert_eq!(message, "The connection was lost before the file was complete.");
-                assert!(resumable);
-                break;
-            }
-            Event::Started { .. } | Event::Progress { .. } => {}
-            other => panic!("expected Failed, got {other:?}"),
-        }
-    }
-    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+    let seen = until(&mut events, finished).await;
 
-    // The reason is still there after a restart.
-    quit(engine, events).await;
+    assert!(!seen.iter().any(retrying), "{seen:?}");
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    let ranges = server.ranges();
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    assert_eq!(ranges[2], "bytes=220000-399999");
+}
+
+#[tokio::test]
+async fn retries_go_on_with_growing_waits_until_the_network_returns() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("outage");
     let (engine, mut events) = folder.engine();
-    engine.restore();
-    match next(&mut events).await {
-        Event::Started { error, .. } => {
-            assert_eq!(
-                error.as_deref(),
-                Some("The connection was lost before the file was complete.")
-            );
-        }
-        other => panic!("expected Started, got {other:?}"),
-    }
-    until(&mut events, paused).await;
+    engine.set_streams(1);
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
 
-    engine.remove(1);
-    assert_eq!(next(&mut events).await, Event::Removed { id: 1 });
+    server.go_down();
+    until(&mut events, retrying).await;
+    assert_eq!(engine.running(), 0, "a waiting download kept its place");
+    let requests = server.ranges().len();
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    // Waits of 1 and 2 seconds fit in that; the 4 second one is still going.
+    assert_eq!(server.ranges().len() - requests, 2);
+    server.come_back();
+
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    let last = server.ranges().pop().unwrap();
+    assert!(
+        last.ends_with("-399999") && !last.starts_with("bytes=0-"),
+        "{last}"
+    );
+}
+
+#[tokio::test]
+async fn a_retrying_download_can_be_stopped_or_removed() {
+    let reply = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("stop-retrying");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    server.go_down();
+    until(&mut events, retrying).await;
+
+    engine.pause(id);
+    until(&mut events, paused).await;
+    let requests = server.ranges().len();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(server.ranges().len(), requests, "a stopped download retried");
+
+    engine.resume(id);
+    until(&mut events, retrying).await;
+    // Quitting doesn't wait out the retry.
+    tokio::time::timeout(Duration::from_millis(500), engine.close())
+        .await
+        .expect("close hung");
+    let (engine, mut events) = {
+        drop(engine);
+        while events.recv().await.is_some() {}
+        folder.engine()
+    };
+    engine.restore();
+    until(&mut events, retrying).await;
+    engine.remove(id);
+    until(&mut events, |e| matches!(e, Event::Removed { .. })).await;
     assert_eq!(folder.names(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_file_that_changed_while_offline_is_not_retried() {
+    let reply = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("changed-offline");
+    let (engine, mut events) = folder.engine();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    server.go_down();
+    until(&mut events, retrying).await;
+    server.replace("/a.bin", Reply::ok(content(500_000)).parts(Parts::Honest));
+    server.come_back();
+
+    until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+    let requests = server.ranges().len();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    assert_eq!(server.ranges().len(), requests, "a changed file was retried");
+    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
 }
 
 #[tokio::test]
@@ -635,6 +768,10 @@ async fn until(events: &mut UnboundedReceiver<Event>, wanted: fn(&Event) -> bool
 
 fn paused(event: &Event) -> bool {
     matches!(event, Event::Paused { .. })
+}
+
+fn retrying(event: &Event) -> bool {
+    matches!(event, Event::Retrying { .. })
 }
 
 fn finished(event: &Event) -> bool {
@@ -867,16 +1004,11 @@ async fn resuming_never_joins_a_different_version_of_the_file() {
         until(&mut events, paused).await;
 
         engine.resume(id);
-        let seen = until(&mut events, |e| {
-            matches!(e, Event::Failed { .. } | Event::Changed { .. })
-        })
-        .await;
+        let seen = until(&mut events, |e| retrying(e) || matches!(e, Event::Changed { .. })).await;
 
         match parts {
-            Parts::Refused => assert!(
-                matches!(seen.last(), Some(Event::Failed { resumable: true, .. })),
-                "{seen:?}"
-            ),
+            // A busy server may let it continue later.
+            Parts::Refused => assert!(seen.last().is_some_and(retrying), "{seen:?}"),
             _ => assert!(matches!(seen.last(), Some(Event::Changed { .. })), "{seen:?}"),
         }
         assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
@@ -1127,10 +1259,7 @@ async fn reopening_offline_keeps_a_download_that_cant_resume() {
     for _ in 0..2 {
         let (engine, mut events) = folder.engine();
         engine.restore();
-        let seen = until(&mut events, |e| {
-            matches!(e, Event::Failed { .. } | Event::Paused { .. })
-        })
-        .await;
+        let seen = until(&mut events, retrying).await;
         assert!(
             matches!(seen[0], Event::Started { .. }),
             "no name for the row: {seen:?}"

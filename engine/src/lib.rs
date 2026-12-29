@@ -56,6 +56,12 @@ pub enum Event {
     Removed {
         id: u64,
     },
+    /// The connection is down, and it will be tried again after a wait. `pause` or `remove` ends that.
+    Retrying {
+        id: u64,
+        /// What went wrong.
+        message: String,
+    },
     /// The server has a different file now. What was downloaded is kept until `start_over` or `remove`.
     Changed {
         id: u64,
@@ -136,7 +142,7 @@ impl Engine {
         Ok((engine, receiver))
     }
 
-    /// How many downloads are under way: not paused, finished or failed.
+    /// How many downloads are under way: not paused, waiting to retry, finished or failed.
     pub fn running(&self) -> usize {
         self.running.load(Ordering::SeqCst)
     }
@@ -257,7 +263,40 @@ impl Engine {
 }
 
 const LOST: &str = "The connection was lost before the file was complete.";
-const CHANGED: &str = "The file on the server has changed since the download started.";
+
+/// Why a transfer ended early.
+enum Error {
+    /// The server has a different file now. Never retried: only the user can say what to do.
+    Changed,
+    /// The connection or the server let us down, so trying again may work.
+    Lost(String),
+    Failed(String),
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Error {
+        Error::Failed(message)
+    }
+}
+
+/// An answer that wasn't what we asked for. A busy or broken server may answer properly later.
+fn refused(status: StatusCode, message: String) -> Error {
+    let passing = status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        );
+    if passing {
+        Error::Lost(message)
+    } else {
+        Error::Failed(message)
+    }
+}
+
+/// The wait before the next try, after `tries` waits with nothing to show for them.
+fn backoff(tries: u32) -> Duration {
+    Duration::from_secs((1 << tries.min(5)).min(30))
+}
 
 fn parse(link: &str) -> Result<reqwest::Url, String> {
     reqwest::Url::parse(link)
@@ -295,6 +334,7 @@ enum End {
     Changed,
     /// The engine was dropped.
     Closed,
+    Lost(String),
     Failed(String),
 }
 
@@ -322,6 +362,10 @@ impl Download {
         if keep {
             self.announce();
         }
+        // True when what comes next must be checked against what was there before: from a lost connection
+        // until it is paused or stopped some other way, and when trying a changed file again.
+        let mut retrying = false;
+        let mut tries = 0;
         loop {
             let (paused, finished) = {
                 let record = self.record.lock().unwrap();
@@ -337,12 +381,14 @@ impl Download {
                 continue;
             }
             if paused {
+                (retrying, tries) = (false, 0);
                 match commands.recv().await {
                     Some(Command::Resume) => {
                         counted = Some(Counted::new(&self.running));
                         {
                             let mut record = self.record.lock().unwrap();
                             record.paused = false;
+                            retrying = record.changed;
                             record.changed = false;
                         }
                         self.save().await;
@@ -368,7 +414,14 @@ impl Download {
                 continue;
             }
             let id = self.id;
-            let end = self.run(&mut commands).await;
+            let before = self.record.lock().unwrap().downloaded();
+            let end = match self.run(&mut commands, retrying).await {
+                // A new link that has never answered may be a typo, so that fails straight away.
+                End::Lost(message) if !(keep || self.record.lock().unwrap().name.is_some()) => {
+                    End::Failed(message)
+                }
+                end => end,
+            };
             match end {
                 End::Finished(path, marked) => {
                     {
@@ -427,6 +480,52 @@ impl Download {
                     self.emit(Event::Changed { id });
                 }
                 End::Closed => return self.save().await,
+                // shortcut: one that can't resume starts over on every try, so a server that always cuts it
+                // short uses data until the user stops it; limit the tries if that happens in practice.
+                End::Lost(message) => {
+                    (keep, retrying) = (true, true);
+                    {
+                        let mut record = self.record.lock().unwrap();
+                        record.error = Some(message);
+                        // One that can't resume starts from zero each time, so its waits keep growing.
+                        if record.resumable && record.downloaded() > before {
+                            tries = 0;
+                        }
+                    }
+                    self.save().await;
+                    // Waiting gives up its place.
+                    drop(counted.take());
+                    self.emit_retrying();
+                    let delay = tokio::time::sleep(backoff(tries));
+                    tokio::pin!(delay);
+                    tries += 1;
+                    loop {
+                        tokio::select! {
+                            _ = &mut delay => {}
+                            command = commands.recv() => match command {
+                                Some(Command::Pause) => {
+                                    keep = true;
+                                    self.record.lock().unwrap().paused = true;
+                                    self.save().await;
+                                    self.emit(Event::Paused { id });
+                                }
+                                Some(Command::Remove) if self.removed() => return,
+                                Some(Command::Resume | Command::Remove) => {}
+                                Some(Command::Show) => {
+                                    self.announce();
+                                    self.emit_retrying();
+                                    continue;
+                                }
+                                Some(Command::StartOver) => continue,
+                                Some(Command::Close) | None => return,
+                            },
+                        }
+                        break;
+                    }
+                    if !self.record.lock().unwrap().paused {
+                        counted = Some(Counted::new(&self.running));
+                    }
+                }
                 End::Failed(message) => {
                     let resumable = {
                         let mut record = self.record.lock().unwrap();
@@ -454,7 +553,7 @@ impl Download {
         }
     }
 
-    async fn run(&self, commands: &mut mpsc::UnboundedReceiver<Command>) -> End {
+    async fn run(&self, commands: &mut mpsc::UnboundedReceiver<Command>, retrying: bool) -> End {
         let fresh = {
             let mut record = self.record.lock().unwrap();
             if let Some(temporary) = record.temporary.clone().filter(|_| record.name.is_some()) {
@@ -476,27 +575,30 @@ impl Download {
                     return End::Gone;
                 }
                 // A file shorter than the record says was changed by something else.
-                if !record.resumable || length.is_none_or(|l| l < held.max().unwrap_or(0)) {
+                if record.resumable && length.is_none_or(|l| l < held.max().unwrap_or(0)) {
                     record.start_over();
                 }
             }
-            record.name.is_none()
+            // One that can't resume keeps what it has until the server answers.
+            record.name.is_none() || !record.resumable
         };
         // A fresh one shows itself once the server has named the file.
-        if !fresh {
+        // A retry keeps showing as one until data arrives.
+        if !fresh && !retrying {
             self.show();
         }
 
         let transfer = async {
             if fresh {
-                self.start().await
+                self.start(retrying).await
             } else {
                 self.carry_on().await
             }
         };
         tokio::pin!(transfer);
         // Bytes on hand at recent moments; the oldest is what speed is measured from.
-        let mut samples = VecDeque::from([(Instant::now(), self.record.lock().unwrap().downloaded())]);
+        let at_start = self.record.lock().unwrap().downloaded();
+        let mut samples = VecDeque::from([(Instant::now(), at_start)]);
         let period = Duration::from_millis(200);
         let mut tick = tokio::time::interval_at(Instant::now() + period, period);
         let mut saved = Instant::now();
@@ -504,20 +606,27 @@ impl Download {
             tokio::select! {
                 done = &mut transfer => match done {
                     Ok(()) => break,
-                    Err(message) if message == CHANGED => return End::Changed,
-                    Err(message) => return End::Failed(message),
+                    Err(Error::Changed) => return End::Changed,
+                    Err(Error::Lost(message)) => return End::Lost(message),
+                    Err(Error::Failed(message)) => return End::Failed(message),
                 },
                 // Returning drops the transfer, which stops every stream.
                 command = commands.recv() => match command {
                     Some(Command::Pause) => return End::Paused,
                     Some(Command::Remove) => return End::Removed,
                     Some(Command::Resume | Command::StartOver) => {}
-                    Some(Command::Show) => self.show(),
+                    Some(Command::Show) => {
+                        self.show();
+                        if retrying {
+                            self.emit_retrying();
+                        }
+                    }
                     Some(Command::Close) | None => return End::Closed,
                 },
                 _ = tick.tick() => {
                     let now = self.record.lock().unwrap().downloaded();
-                    if now > 0 {
+                    // Old progress isn't news while a retry or a fresh start is still connecting.
+                    if now > 0 && (now != at_start || !(retrying || fresh)) {
                         self.progress(now, speed(&mut samples, now));
                     }
                     // A crash loses no more than this much.
@@ -557,7 +666,8 @@ impl Download {
     }
 
     /// Downloads from the beginning.
-    async fn start(&self) -> Result<(), String> {
+    /// With `check`, a server offering a different file than before is `Changed`.
+    async fn start(&self, check: bool) -> Result<(), Error> {
         let (link, folder, streams) = {
             let record = self.record.lock().unwrap();
             (record.link.clone(), record.folder.clone(), record.streams)
@@ -571,19 +681,30 @@ impl Download {
         if ranged.is_none() && response.status() != StatusCode::OK {
             response = get(client, url, None).await?;
             if response.status() != StatusCode::OK {
-                return Err(format!("The server answered {}.", response.status()));
+                let status = response.status();
+                return Err(refused(status, format!("The server answered {status}.")));
             }
         }
 
         let name = name::from_response(&response);
         if is_compressed(&response, &name) {
-            return Err("The server sent a compressed copy instead of the file.".to_string());
+            return Err("The server sent a compressed copy instead of the file."
+                .to_string()
+                .into());
         }
         let total = ranged.or(response.content_length());
         let size = ranged.unwrap_or(0);
         let streams = ranged.map_or(1, |size| size.min(streams as u64).max(1));
         let start = |i: u64| size / streams * i + i.min(size % streams);
         let spans: Vec<(u64, u64)> = (0..streams).map(|i| (start(i), start(i + 1))).collect();
+        {
+            let mut record = self.record.lock().unwrap();
+            let resized = record.total.is_some() && record.total != total;
+            if check && record.name.is_some() && (resized || record.version != version(&response)) {
+                return Err(Error::Changed);
+            }
+            record.start_over();
+        }
 
         // Made and recorded with no await between, so a pause can't leave a file nothing knows about.
         let (file, temporary) = create_new(&folder, &format!("{name}.zipdm-part")).map_err(save_error)?;
@@ -624,12 +745,17 @@ impl Download {
         // How much more the first stream writes once it reaches the second part: nothing, or all the rest.
         let (decide, rest) = oneshot::channel();
         let rest = (streams > 1).then_some(rest);
+        // How many streams are receiving, or about to.
+        let live = Arc::default();
+        // Held until the others are under way, so an early drop of the first doesn't restart them all.
+        let others = Counted::new(&live);
         let first_length = if streams > 1 { Some(spans[0].1) } else { total };
-        writers.spawn(receive(
-            response,
-            file,
-            first_length,
-            rest,
+        writers.spawn(stream(
+            client.clone(),
+            response.url().clone(),
+            Counted::new(&live),
+            live.clone(),
+            receive(response, file, first_length, rest, self.record.clone(), 0),
             self.record.clone(),
             0,
         ));
@@ -637,7 +763,7 @@ impl Download {
             match opening.await {
                 Ok(parts) => {
                     for (i, (from, to, response)) in parts_in_order(parts).into_iter().enumerate() {
-                        self.write_part(&mut writers, &temporary, i + 1, from, to, response)
+                        self.write_part(&mut writers, &live, &temporary, i + 1, from, to, response)
                             .await?;
                     }
                     let _ = decide.send(0);
@@ -653,15 +779,16 @@ impl Download {
                 }
             }
         }
+        drop(others);
         finish(writers).await
     }
 
     /// Fetches what is missing of each part, after checking the server still has the same file.
-    async fn carry_on(&self) -> Result<(), String> {
+    async fn carry_on(&self) -> Result<(), Error> {
         let record = self.record.lock().unwrap().clone();
         let url = parse(&record.link)?;
         let (Some(temporary), Some(total)) = (record.temporary, record.total) else {
-            return Err("The download stopped unexpectedly.".to_string());
+            return Err("The download stopped unexpectedly.".to_string().into());
         };
         let mut missing = record
             .parts
@@ -676,32 +803,34 @@ impl Download {
         let range = format!("bytes={from}-{}", to - 1);
         let first = get(&self.client, url, Some(range)).await?;
         if changed(&first, &record.version, total) {
-            return Err(CHANGED.to_string());
+            return Err(Error::Changed);
         }
         if content_range(&first) != Some((from, to - 1, total)) {
-            return Err(format!(
-                "The server wouldn't continue: it answered {}.",
-                first.status()
-            ));
+            let status = first.status();
+            let message = format!("The server wouldn't continue: it answered {status}.");
+            return Err(refused(status, message));
         }
         let url = first.url().clone();
         let mut writers = JoinSet::new();
-        self.write_part(&mut writers, &temporary, i, from, to, first)
+        let live = Arc::default();
+        self.write_part(&mut writers, &live, &temporary, i, from, to, first)
             .await?;
+        let opening = Counted::new(&live);
 
         let mut others: Vec<_> = missing.collect();
         let spans = others.iter().map(|&(_, from, to)| (from, to));
         let open = |spans| open_parts(&self.client, url.clone(), record.version.clone(), spans, total);
         let opened = open(spans.collect::<Vec<_>>().into_iter()).await;
         if let Err(true) = opened {
-            return Err(CHANGED.to_string());
+            return Err(Error::Changed);
         }
         if let Ok(parts) = opened {
             for ((i, ..), (from, to, response)) in others.drain(..).zip(parts_in_order(parts)) {
-                self.write_part(&mut writers, &temporary, i, from, to, response)
+                self.write_part(&mut writers, &live, &temporary, i, from, to, response)
                     .await?;
             }
         }
+        drop(opening);
         finish(writers).await?;
         // A server that limits connections gets the remaining parts one at a time.
         for (i, from, to) in others {
@@ -713,41 +842,47 @@ impl Download {
                             break part;
                         }
                     }
-                    Err(true) => return Err(CHANGED.to_string()),
+                    Err(true) => return Err(Error::Changed),
                     Err(false) => {}
                 }
                 tries -= 1;
                 if tries == 0 {
-                    return Err("The server wouldn't send the rest of the file.".to_string());
+                    let message = "The server wouldn't send the rest of the file.".to_string();
+                    return Err(Error::Lost(message));
                 }
                 // It may not have noticed yet that the last connection closed.
                 tokio::time::sleep(Duration::from_secs(1)).await;
             };
             let mut writer = JoinSet::new();
-            self.write_part(&mut writer, &temporary, i, from, to, response)
+            self.write_part(&mut writer, &live, &temporary, i, from, to, response)
                 .await?;
             finish(writer).await?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_part(
         &self,
-        writers: &mut JoinSet<Result<(), String>>,
+        writers: &mut JoinSet<Result<(), Error>>,
+        live: &Arc<AtomicUsize>,
         temporary: &Path,
         part: usize,
         from: u64,
         to: u64,
         response: Response,
-    ) -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(temporary)
-            .await
-            .map_err(save_error)?;
-        file.seek(SeekFrom::Start(from)).await.map_err(save_error)?;
+    ) -> Result<(), Error> {
+        let file = open_at(temporary, from).await?;
         let length = Some(to - from);
-        writers.spawn(receive(response, file, length, None, self.record.clone(), part));
+        writers.spawn(stream(
+            self.client.clone(),
+            response.url().clone(),
+            Counted::new(live),
+            live.clone(),
+            receive(response, file, length, None, self.record.clone(), part),
+            self.record.clone(),
+            part,
+        ));
         Ok(())
     }
 
@@ -788,6 +923,11 @@ impl Download {
         } else if paused {
             self.emit(Event::Paused { id: self.id });
         }
+    }
+
+    fn emit_retrying(&self) {
+        let message = self.record.lock().unwrap().error.clone().unwrap_or_default();
+        self.emit(Event::Retrying { id: self.id, message });
     }
 
     fn progress(&self, downloaded: u64, speed: u64) {
@@ -866,32 +1006,98 @@ fn parts_in_order(mut parts: Vec<(u64, u64, Response)>) -> Vec<(u64, u64, Respon
     parts
 }
 
-/// Waits for every stream, stopping the others as soon as one fails.
-/// shortcut: a stream that drops stops the whole download; the retry ticket should refetch just its part.
-async fn finish(mut writers: JoinSet<Result<(), String>>) -> Result<(), String> {
+async fn open_at(temporary: &Path, from: u64) -> Result<File, String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(temporary)
+        .await
+        .map_err(save_error)?;
+    file.seek(SeekFrom::Start(from)).await.map_err(save_error)?;
+    Ok(file)
+}
+
+/// One stream. If its connection drops while others are still receiving, it fetches the rest of its own
+/// part again without disturbing them. When none are, the whole download waits and retries instead.
+async fn stream(
+    client: reqwest::Client,
+    url: reqwest::Url,
+    counted: Counted,
+    live: Arc<AtomicUsize>,
+    first: impl std::future::Future<Output = Result<(), Error>>,
+    record: Shared,
+    part: usize,
+) -> Result<(), Error> {
+    let mut outcome = first.await;
+    drop(counted);
+    let mut tries = 0;
+    loop {
+        let now = record.lock().unwrap().clone();
+        // Without a way to tell versions apart, a new request could join two different files.
+        if !matches!(outcome, Err(Error::Lost(_))) || !now.resumable || live.load(Ordering::SeqCst) == 0 {
+            return outcome;
+        }
+        for _ in 0..backoff(tries).as_secs() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // The others are done or down, so the whole download waits and says so.
+            if live.load(Ordering::SeqCst) == 0 {
+                return outcome;
+            }
+        }
+        tries += 1;
+        let (Some(temporary), Some(total), Some(&Part { start, end, done })) =
+            (now.temporary, now.total, now.parts.get(part))
+        else {
+            return outcome;
+        };
+        let from = start + done;
+        if from == end {
+            return Ok(());
+        }
+        let range = format!("bytes={from}-{}", end - 1);
+        let Ok(response) = get(&client, url.clone(), Some(range)).await else {
+            continue;
+        };
+        if changed(&response, &now.version, total) {
+            return Err(Error::Changed);
+        }
+        if content_range(&response) != Some((from, end - 1, total)) {
+            continue;
+        }
+        let file = open_at(&temporary, from).await?;
+        let _counted = Counted::new(&live);
+        outcome = receive(response, file, Some(end - from), None, record.clone(), part).await;
+        if record.lock().unwrap().parts[part].done > done {
+            tries = 0;
+        }
+    }
+}
+
+/// Waits for every stream, stopping the others as soon as one gives up.
+async fn finish(mut writers: JoinSet<Result<(), Error>>) -> Result<(), Error> {
     while let Some(done) = writers.join_next().await {
         done.map_err(|_| "The download stopped unexpectedly.".to_string())??;
     }
     Ok(())
 }
 
-async fn get(client: &reqwest::Client, url: reqwest::Url, range: Option<String>) -> Result<Response, String> {
+async fn get(client: &reqwest::Client, url: reqwest::Url, range: Option<String>) -> Result<Response, Error> {
     // Ask for the file's own bytes, not a compressed form of them.
     let mut request = client.get(url).header(header::ACCEPT_ENCODING, "identity");
     if let Some(range) = range {
         request = request.header(header::RANGE, range);
     }
     request.send().await.map_err(|error| {
-        if error.is_connect() {
+        if error.is_redirect() {
+            return Error::Failed("The link redirects too many times.".to_string());
+        }
+        Error::Lost(if error.is_connect() {
             "Couldn't connect to the server.".to_string()
         } else if error.is_timeout() {
             "The server stopped responding.".to_string()
-        } else if error.is_redirect() {
-            "The link redirects too many times.".to_string()
         } else {
             // Not the library's own text: it repeats the link, which can hold a private token.
             "The server closed the connection without answering.".to_string()
-        }
+        })
     })
 }
 
@@ -949,7 +1155,8 @@ fn speed(samples: &mut VecDeque<(Instant, u64)>, downloaded: u64) -> u64 {
         samples.pop_front();
     }
     let (then, before) = samples[0];
-    ((downloaded - before) as f64 / (now - then).as_secs_f64().max(0.001)) as u64
+    // Starting over can leave less than the older samples saw.
+    (downloaded.saturating_sub(before) as f64 / (now - then).as_secs_f64().max(0.001)) as u64
 }
 
 /// What a server says about which version of a file it sent.
@@ -1037,7 +1244,8 @@ async fn receive(
     mut rest: Option<oneshot::Receiver<u64>>,
     record: Shared,
     part: usize,
-) -> Result<(), String> {
+) -> Result<(), Error> {
+    let lost = || Error::Lost(LOST.to_string());
     let mut left = length.unwrap_or(u64::MAX);
     let mut piece = Bytes::new();
     loop {
@@ -1051,7 +1259,7 @@ async fn receive(
             }
         }
         if piece.is_empty() {
-            match response.chunk().await.map_err(|_| LOST)? {
+            match response.chunk().await.map_err(|_| lost())? {
                 Some(next) => piece = next,
                 None => break,
             }
@@ -1065,7 +1273,7 @@ async fn receive(
         record.lock().unwrap().parts[part].done += take as u64;
     }
     if length.is_some() && left > 0 {
-        return Err(LOST.to_string());
+        return Err(lost());
     }
     Ok(())
 }

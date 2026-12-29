@@ -5,6 +5,7 @@ type Download = { id: number } & (
   | { type: "progress"; downloaded: number; total: number | null; speed: number; streams: Stream[] }
   | { type: "finished"; path: string; marked: boolean; earlier: boolean }
   | { type: "paused" }
+  | { type: "retrying"; message: string }
   | { type: "removed" }
   | { type: "changed" }
   | { type: "failed"; message: string; resumable: boolean }
@@ -55,7 +56,7 @@ function announce(message: string) {
   while (announcements.childElementCount > 20) announcements.firstElementChild!.remove();
 }
 
-type Status = "Downloading" | "Stopped" | "Needs attention" | "Finished" | "Failed";
+type Status = "Downloading" | "Retrying" | "Stopped" | "Needs attention" | "Finished" | "Failed";
 
 type Row = {
   tr: HTMLTableRowElement;
@@ -252,8 +253,8 @@ function ask(question: string, action: string, option = "") {
 const names = (list: [number, Row][]) =>
   list.length === 1 ? list[0][1].name.textContent : `${list.length} downloads`;
 
-const canResume = ([, row]: [number, Row]) => row.unfinished && row.status !== "Downloading";
-const canStop = ([, row]: [number, Row]) => row.status === "Downloading";
+const canStop = ([, row]: [number, Row]) => row.status === "Downloading" || row.status === "Retrying";
+const canResume = (entry: [number, Row]) => entry[1].unfinished && !canStop(entry);
 const canStartOver = ([, row]: [number, Row]) => row.status === "Needs attention";
 
 async function stop(chosen: () => [number, Row][]) {
@@ -563,6 +564,8 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     current.downloaded = downloaded;
     current.streams = payload.streams;
     current.total = total;
+    // Data is arriving again.
+    if (current.status === "Retrying") setStatus(current, "Downloading");
     if (total) {
       bar.max = total;
       bar.value = downloaded;
@@ -580,6 +583,13 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     if (!current.resumable) lose(current);
     setStatus(current, "Stopped");
     announce(`${name.textContent}: stopped`);
+  } else if (payload.type === "retrying") {
+    // It starts over, so there is nothing for Stop to warn about losing.
+    if (!current.resumable) lose(current);
+    // Sent again after every try; said once.
+    if (current.status !== "Retrying") announce(`${name.textContent}: retrying`);
+    current.lastError = payload.message;
+    setStatus(current, "Retrying");
   } else if (payload.type === "changed") {
     const why = "the file on the server has changed";
     current.lastError = why;

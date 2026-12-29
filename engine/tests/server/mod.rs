@@ -16,6 +16,8 @@ pub struct Reply {
     framing: Framing,
     /// Drop the connection after this many body bytes.
     cut_after: Option<usize>,
+    /// Drop the connection after this many body bytes, the first time only that a later part is asked for.
+    cut_once: Option<(Arc<AtomicBool>, usize)>,
     /// Stop halfway through the body until this is notified.
     hold: Option<Arc<Notify>>,
     /// Close the connection without answering at all.
@@ -68,6 +70,7 @@ impl Reply {
             body,
             framing: Framing::ContentLength,
             cut_after: None,
+            cut_once: None,
             hold: None,
             hang_up: false,
             fast_first: false,
@@ -117,6 +120,11 @@ impl Reply {
 
     pub fn cut_after(mut self, bytes: usize) -> Reply {
         self.cut_after = Some(bytes);
+        self
+    }
+
+    pub fn cut_later_part_once(mut self, bytes: usize) -> Reply {
+        self.cut_once = Some((Arc::default(), bytes));
         self
     }
 
@@ -180,7 +188,12 @@ impl Server {
         self.traffic.sent.load(Ordering::SeqCst)
     }
 
-    /// From now on, hang up on every request.
+    /// The network returns after `go_down`.
+    pub fn come_back(&self) {
+        self.traffic.down.store(false, Ordering::SeqCst);
+    }
+
+    /// From now on, cut every answer under way and hang up on every request.
     pub fn go_down(&self) {
         self.traffic.down.store(true, Ordering::SeqCst);
     }
@@ -230,6 +243,11 @@ async fn serve(mut socket: TcpStream, routes: Routes, ranges: Ranges, traffic: A
     }
     if reply.fast_first && range == "bytes=0-" {
         reply.pace = None;
+    }
+    if let Some((done, bytes)) = &reply.cut_once {
+        if !(range.is_empty() || range.starts_with("bytes=0-")) && !done.swap(true, Ordering::SeqCst) {
+            reply.cut_after = Some(*bytes);
+        }
     }
     if !reply.hang_up && !traffic.down.load(Ordering::SeqCst) {
         let _ = send(&mut socket, reply, &traffic).await;
@@ -297,6 +315,9 @@ async fn send(socket: &mut TcpStream, reply: Reply, traffic: &Traffic) -> std::i
         .pace
         .unwrap_or(((reply.body.len() / 2).max(1), Duration::from_millis(1)));
     for piece in reply.body[..sent].chunks(size) {
+        if traffic.down.load(Ordering::SeqCst) {
+            return socket.shutdown().await;
+        }
         if offset > 0 && reply.pace.is_none() {
             if let Some(release) = &reply.hold {
                 release.notified().await;
