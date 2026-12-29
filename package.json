@@ -4,7 +4,7 @@
   "license": "MIT",
   "scripts": {
     "build:ui": "tsc -p ui && node -e \"for (const f of ['index.html', 'style.css']) require('fs').copyFileSync('ui/' + f, 'ui/dist/' + f)\"",
-    "test:ui": "node --test ui/select.test.mjs",
+    "test:ui": "node --test ui/select.test.mjs ui/filetype.test.mjs",
     "tauri": "tauri"
   },
   "devDependencies": {

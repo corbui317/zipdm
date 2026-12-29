@@ -23,6 +23,18 @@ type NativeMenu = {
 };
 
 import { pick as picked } from "./select.js";
+import { kindOf, type Kind } from "./filetype.js";
+
+// A page, with a mark for the file type cut out of it or drawn below the fold.
+const page = "M3 1h7l3 3v11H3zM4.5 2.5v11h7V5H9V2.5z";
+const icons: Record<Kind, string> = {
+  music: `${page}M9 6v4.6a1.7 1.7 0 1 1-1-1.5V6z`,
+  video: `${page}M6 7l4.5 2.5L6 12z`,
+  program: "M1 2h14v12H1zM2.5 5.5v7h11v-7zM4 7l3 2-3 2v-1.3L5.2 9 4 8.3zM7.5 10H11v1H7.5z",
+  document: `${page}M6 7h4v1H6zM6 9h4v1H6zM6 11h3v1H6z`,
+  compressed: `${page}M6 3h1.5v1.5H6zM7.5 4.5H9V6H7.5zM6 6h1.5v1.5H6zM7.5 7.5H9V9H7.5zM6 9h3v3H6z`,
+  other: page,
+};
 
 const form = document.querySelector("form")!;
 const input = document.querySelector("input")!;
@@ -44,6 +56,7 @@ type Status = "Downloading" | "Stopped" | "Needs attention" | "Finished" | "Fail
 
 type Row = {
   tr: HTMLTableRowElement;
+  icon: SVGPathElement;
   name: HTMLElement;
   // Under the name: where a finished file went, and its checksum.
   extra: HTMLElement;
@@ -72,8 +85,10 @@ function row(id: number) {
   if (!found) {
     const tr = document.createElement("tr");
     const cells = Array.from({ length: 7 }, () => tr.insertCell());
+    cells[0].innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path /></svg>';
     const made: Row = {
       tr,
+      icon: cells[0].querySelector("path")!,
       name: document.createElement("div"),
       extra: document.createElement("div"),
       size: cells[1],
@@ -97,10 +112,16 @@ function row(id: number) {
     tr.setAttribute("aria-selected", "false");
     table.prepend(tr);
     rows.set(id, made);
+    setName(made, "");
     setStatus(made, "Downloading");
     found = made;
   }
   return found;
+}
+
+function setName(row: Row, name: string) {
+  row.name.textContent = name;
+  row.icon.setAttribute("d", icons[kindOf(name)]);
 }
 
 function setStatus(row: Row, status: Status, detail = "") {
@@ -383,7 +404,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   const current = row(payload.id);
   const { name, bar } = current;
   if (payload.type === "started") {
-    name.textContent = payload.name;
+    setName(current, payload.name);
     bar.setAttribute("aria-label", payload.name);
     current.added.textContent = date(payload.added);
     current.resumable = payload.resumable;

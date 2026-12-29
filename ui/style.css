@@ -10,6 +10,8 @@ button { font: inherit; padding: 6px 16px; }
 [aria-disabled="true"] { opacity: 0.4; }
 svg { width: 14px; height: 14px; fill: currentColor; }
 #scroll { overflow-x: auto; }
+td:first-child { position: relative; padding-left: 28px; }
+td > svg { position: absolute; left: 6px; top: 8px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 6px; border-bottom: 1px solid #8884; text-align: left; vertical-align: top; white-space: nowrap; }
 tbody tr { -webkit-user-select: none; user-select: none; cursor: default; }
