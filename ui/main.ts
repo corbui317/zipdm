@@ -290,17 +290,15 @@ async function setQueue(stopped: boolean) {
   }
 }
 
+// Also what Stop all does, so that starting the queue brings back what it stopped.
 async function stopQueue() {
   if (await mayLose(() => [...rows].filter(isRunning))) await setQueue(true);
 }
 
-async function stop(chosen: () => [number, Row][], everything = false) {
-  if (!(await mayLose(chosen))) return;
+async function stop() {
+  if (!(await mayLose(selected))) return;
   // Chosen again, as a download may have ended meanwhile.
-  const targets = chosen().filter(canStop);
-  // Before the rest, so that stopping one doesn't start the next.
-  if (everything) await setQueue(true);
-  for (const [id] of targets) void __TAURI__.core.invoke("pause", { id });
+  for (const [id] of selected().filter(canStop)) void __TAURI__.core.invoke("pause", { id });
 }
 
 function resume() {
@@ -439,8 +437,8 @@ function clearFinished() {
 // One entry for each button and menu item.
 const actions = {
   resume: { label: "Resume", can: () => selected().some(canResume), run: resume },
-  stop: { label: "Stop", can: () => selected().some(canStop), run: () => stop(selected) },
-  "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows], true) },
+  stop: { label: "Stop", can: () => selected().some(canStop), run: stop },
+  "stop-all": { label: "Stop all", can: () => [...rows].some(queueStopped ? isRunning : canStop), run: stopQueue },
   "start-queue": { label: "Start queue", can: () => queueStopped, run: () => setQueue(false) },
   "stop-queue": { label: "Stop queue", can: () => !queueStopped, run: stopQueue },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
@@ -606,7 +604,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     setStatus(current, "Queued");
     // Still "Queued" underneath, so it can be stopped for good or resumed.
     if (payload.held) {
-      current.statusText.textContent = "Stopped: by Stop queue";
+      current.statusText.textContent = "Stopped: with the queue";
       announce(`${name.textContent}: stopped with the queue`);
     }
   } else if (payload.type === "retrying") {
