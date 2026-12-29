@@ -26,7 +26,7 @@
   "plugins": {
     "updater": {
       "endpoints": ["https://github.com/corbui317/zipdm/releases/latest/download/latest.json"],
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdGQTBBOUJDNEE5RjZERTEKUldUaGJaOUt2S21nZjdxQzdPUWo2T1ZCRWNKNVEwK3hyWUFOSWFKcm1WUFo0aEpSMVk2V2hTdkMK",
       "requireSignedVersion": true
     }
   }
