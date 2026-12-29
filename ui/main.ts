@@ -473,9 +473,10 @@ function readLinks() {
   addNow.hidden = many;
   addQueue.textContent = many ? "Add all to queue" : "Add to queue";
   for (const button of [addQueue, addNow]) button.setAttribute("aria-disabled", String(!links.length));
-  addError.textContent = "";
   const link = links.length === 1 ? links[0] : "";
-  if (link === probed) return;
+  // Why the check failed stays while the link is the same.
+  if (link && link === probed) return;
+  addError.textContent = "";
   probed = link;
   clearTimeout(probeSoon);
   if (!link) return;
@@ -509,6 +510,12 @@ function offerLinks(links: string[]) {
   readLinks();
 }
 
+// Links copied while the window is open join what is in it.
+function appendLinks(links: string[]) {
+  linkBox.value = [linkBox.value.trimEnd(), ...links].filter(Boolean).join("\n");
+  readLinks();
+}
+
 async function openAdd(copied?: string[]) {
   if (adder.open || dialog.open || panel.open) return;
   linkBox.value = status.textContent = "";
@@ -526,7 +533,14 @@ async function openAdd(copied?: string[]) {
 
 async function addLinks(now: boolean) {
   let links = linksIn(linkBox.value);
-  if (!links.length || !folder || adding) return;
+  if (!links.length || adding) return;
+  if (!folder || !streams.validity.valid) {
+    addError.textContent = folder ? "Streams must be a whole number from 1 to 32." : "Choose a folder first.";
+    return;
+  }
+  // As they are now, whatever changes while the links are being added.
+  const into = folder;
+  const count = streams.valueAsNumber;
   adding = true;
   try {
     const known = await __TAURI__.core.invoke<string[]>("listed", { links });
@@ -547,13 +561,13 @@ async function addLinks(now: boolean) {
     const refusals: string[] = [];
     for (const link of links) {
       try {
-        const args = { link, folder, now, streams: streams.valueAsNumber || 8 };
+        const args = { link, folder: into, now, streams: count };
         const id = await __TAURI__.core.invoke<number>("add", args);
         const made = row(id);
         made.name.textContent ||= link;
         // One that fails before the server answers is never "started".
         made.link ||= link;
-        made.location ||= folder;
+        made.location ||= into;
         added++;
       } catch (refused) {
         refusals.push(String(refused));
@@ -575,7 +589,9 @@ async function addLinks(now: boolean) {
 
 addQueue.addEventListener("click", () => void addLinks(false));
 addNow.addEventListener("click", () => void addLinks(true));
-adder.querySelector("#cancel-add")!.addEventListener("click", () => adder.close());
+// Part way through adding, there is nothing left to cancel.
+adder.addEventListener("cancel", (event) => adding && event.preventDefault());
+adder.querySelector("#cancel-add")!.addEventListener("click", () => adding || adder.close());
 adder.querySelector("#change-folder")!.addEventListener("click", async () => {
   const chosen = await __TAURI__.core.invoke<string | null>("pick_folder", { current: folder });
   if (chosen) folderText.textContent = folder = chosen;
@@ -801,7 +817,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
 await __TAURI__.event.listen<number[]>("reveal", ({ payload }) => {
   const found = payload.flatMap((id) => rows.get(id)?.tr ?? []);
   // A question on screen is about the rows already selected.
-  if (!found.length || dialog.open) return;
+  if (!found.length || dialog.open || adder.open) return;
   if (panel.open) panel.close();
   anchor = found[0];
   for (const tr of allRows()) tr.setAttribute("aria-selected", String(found.includes(tr)));
@@ -841,10 +857,14 @@ const watching = document.querySelector<HTMLInputElement>("#watch")!;
 await __TAURI__.event.listen<string>("copied", async ({ payload }) => {
   const links = linksIn(payload);
   // Copying from the details panel, or while a question is up, isn't asking to add.
-  if (!links.length || dialog.open || panel.open) return;
+  if (dialog.open || panel.open || adding) return;
+  const there = adder.open ? linksIn(linkBox.value) : [];
+  const fresh = links.filter((link) => !there.includes(link));
+  // Only come forward for something to show.
+  if (!fresh.length) return;
   await __TAURI__.core.invoke("bring_forward", {});
-  if (adder.open) offerLinks(links);
-  else await openAdd(links);
+  if (adder.open) appendLinks(fresh);
+  else await openAdd(fresh);
 });
 watching.checked = localStorage.getItem("watch-clipboard") === "on";
 if (watching.checked) void __TAURI__.core.invoke("watch_clipboard", { on: true });

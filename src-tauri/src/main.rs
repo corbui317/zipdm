@@ -65,13 +65,16 @@ async fn listed(links: Vec<String>, engine: State<'_, Engine>) -> Result<Vec<Str
 /// The copied text, or nothing if the clipboard holds no text.
 #[tauri::command]
 async fn clipboard() -> String {
-    read_clipboard()
+    read_clipboard().unwrap_or_default()
 }
 
-fn read_clipboard() -> String {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.get_text())
-        .unwrap_or_default()
+/// None when the clipboard couldn't be read, as when another program is holding it.
+fn read_clipboard() -> Option<String> {
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+        Ok(text) => Some(text),
+        Err(arboard::Error::ContentNotAvailable) => Some(String::new()),
+        Err(_) => None,
+    }
 }
 
 #[tauri::command]
@@ -92,7 +95,9 @@ fn watch(app: AppHandle) {
                 last = None;
                 continue;
             }
-            let text = read_clipboard();
+            let Some(text) = read_clipboard() else {
+                continue;
+            };
             if last.as_ref().is_some_and(|last| *last != text) {
                 let _ = app.emit("copied", &text);
             }

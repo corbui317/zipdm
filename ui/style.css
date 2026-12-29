@@ -32,10 +32,12 @@ dd { margin: 0; }
 #add h2 { margin-top: 0; font-size: 1.2em; }
 #add textarea { box-sizing: border-box; width: 100%; font: inherit; margin-top: 4px; resize: vertical; }
 #add dd { overflow-wrap: anywhere; }
-#one { display: contents; }
+#add dl { grid-template-columns: 4em 1fr; margin: 8px 0; }
 #one[hidden] { display: none; }
 .buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-#add-error:empty, #found:empty, #status:empty { display: none; }
+#add-error:empty { display: none; }
+/* Kept in place, so a screen reader hears what is put in them. */
+#found:empty, #status:empty { margin: 0; }
 #checksum form { display: flex; gap: 4px; margin-bottom: 4px; }
 #checksum { margin-bottom: 12px; }
 td:nth-child(4) { white-space: normal; min-width: 9em; }

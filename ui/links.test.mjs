@@ -12,3 +12,10 @@ test("keeps a bracket that belongs to the link", () => {
   assert.deepEqual(linksIn("https://a.example/f_(1).zip"), ["https://a.example/f_(1).zip"]);
   assert.deepEqual(linksIn("(https://a.example/A_(b)"), ["https://a.example/A_(b)"]);
 });
+
+test("copes with punctuation and Markdown around links", () => {
+  assert.deepEqual(linksIn("See https://a.example/x.zip."), ["https://a.example/x.zip"]);
+  assert.deepEqual(linksIn("[file](https://a.example/x.zip), [https://a.example/y]"), ["https://a.example/x.zip", "https://a.example/y"]);
+  assert.deepEqual(linksIn("https://a.example/x,https://a.example/y"), ["https://a.example/x", "https://a.example/y"]);
+  assert.deepEqual(linksIn("https://a.example/x HTTPS://A.example/x"), ["HTTPS://A.example/x"]);
+});
