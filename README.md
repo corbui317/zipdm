@@ -1,6 +1,6 @@
 # zipdm
 
-A free, open-source download manager for Windows and Apple Silicon Macs. Today it downloads a pasted HTTP or HTTPS link to your Downloads folder, in 8 streams when the server allows it, and shows progress, speed and time left. Downloads are listed in a table where you can select several and stop, resume or delete them, and unfinished ones survive quitting, a crash or a restart. Finished files are marked as from the internet, and you can paste a checksum to verify one. zipdm never opens or runs a file. The plan is in [issue #2](https://github.com/corbui317/zipdm/issues/2).
+A free, open-source download manager for Windows and Apple Silicon Macs. Today it downloads a pasted HTTP or HTTPS link to your Downloads folder, in 8 streams when the server allows it, and shows progress, speed and time left. Downloads are listed in a table where you can select several and stop, resume or delete them, and unfinished ones survive quitting, a crash or a restart. Before continuing one, zipdm checks that the server still has the same file, by its size and its ETag or Last-Modified date; if it has changed, zipdm stops and asks whether to start over. A server that sends neither identifier can't be resumed: the download starts from the beginning. Finished files are marked as from the internet, and you can paste a checksum to verify one. zipdm never opens or runs a file. The plan is in [issue #2](https://github.com/corbui317/zipdm/issues/2).
 
 ## Install
 

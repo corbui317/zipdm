@@ -38,6 +38,11 @@ fn remove(id: u64, engine: State<Engine>) {
     engine.remove(id);
 }
 
+#[tauri::command]
+fn start_over(id: u64, engine: State<Engine>) {
+    engine.start_over(id);
+}
+
 async fn find_update(app: &AppHandle) -> Result<Option<Update>, String> {
     let updater = app.updater().map_err(update_error)?;
     updater.check().await.map_err(update_error)
@@ -88,6 +93,7 @@ fn main() {
             pause,
             resume,
             remove,
+            start_over,
             verify,
             check_update,
             install_update

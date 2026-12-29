@@ -42,6 +42,8 @@ pub enum Parts {
     WrongRange,
     /// Answers 206 with the right range of a newer version of the file.
     Changed,
+    /// Honest for the first half of the file, then `Changed`.
+    ChangedLater,
     /// Never answers them.
     Queued,
     /// Answers 400 to any request with a range, the first one included.
@@ -128,7 +130,10 @@ pub struct Server {
     address: String,
     ranges: Ranges,
     traffic: Arc<Traffic>,
+    routes: Routes,
 }
+
+type Routes = Arc<Mutex<HashMap<String, Reply>>>;
 
 #[derive(Default)]
 struct Traffic {
@@ -145,7 +150,8 @@ type Ranges = Arc<Mutex<Vec<String>>>;
 impl Server {
     pub async fn start(routes: Vec<(&str, Reply)>) -> Server {
         let routes: HashMap<String, Reply> = routes.into_iter().map(|(p, r)| (p.to_string(), r)).collect();
-        let routes = Arc::new(routes);
+        let routes = Arc::new(Mutex::new(routes));
+        let served = routes.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let ranges = Ranges::default();
@@ -154,14 +160,20 @@ impl Server {
         let counted = traffic.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(serve(socket, routes.clone(), seen.clone(), counted.clone()));
+                tokio::spawn(serve(socket, served.clone(), seen.clone(), counted.clone()));
             }
         });
         Server {
             address,
             ranges,
             traffic,
+            routes,
         }
+    }
+
+    /// From now on, answer `path` with `reply`.
+    pub fn replace(&self, path: &str, reply: Reply) {
+        self.routes.lock().unwrap().insert(path.to_string(), reply);
     }
 
     pub fn sent(&self) -> usize {
@@ -187,12 +199,7 @@ impl Server {
     }
 }
 
-async fn serve(
-    mut socket: TcpStream,
-    routes: Arc<HashMap<String, Reply>>,
-    ranges: Ranges,
-    traffic: Arc<Traffic>,
-) {
+async fn serve(mut socket: TcpStream, routes: Routes, ranges: Ranges, traffic: Arc<Traffic>) {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -210,10 +217,8 @@ async fn serve(
         .map(|(_, value)| value.trim().to_string())
         .unwrap_or_default();
     ranges.lock().unwrap().push(range.clone());
-    let mut reply = routes
-        .get(path)
-        .cloned()
-        .unwrap_or_else(|| Reply::status("404 Not Found", Vec::new()));
+    let found = routes.lock().unwrap().get(path).cloned();
+    let mut reply = found.unwrap_or_else(|| Reply::status("404 Not Found", Vec::new()));
     if let Some(parts) = reply.parts {
         reply = part(reply, parts, &range);
     }
@@ -249,7 +254,9 @@ fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
         match parts {
             Parts::Ignored => return reply.header("ETag: \"1\""),
             Parts::Refused => return Reply::status("503 Service Unavailable", Vec::new()),
-            Parts::Changed => {
+            // Past the middle only, so the second of two streams still starts there.
+            Parts::ChangedLater if from <= total / 2 => {}
+            Parts::Changed | Parts::ChangedLater => {
                 version = 2;
                 reply.body.iter_mut().for_each(|b| *b = !*b);
             }

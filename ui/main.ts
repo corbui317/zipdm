@@ -6,6 +6,7 @@ type Download = { id: number } & (
   | { type: "finished"; path: string; marked: boolean }
   | { type: "paused" }
   | { type: "removed" }
+  | { type: "changed" }
   | { type: "failed"; message: string; resumable: boolean }
 );
 
@@ -39,7 +40,7 @@ function announce(message: string) {
   while (announcements.childElementCount > 20) announcements.firstElementChild!.remove();
 }
 
-type Status = "Downloading" | "Stopped" | "Finished" | "Failed";
+type Status = "Downloading" | "Stopped" | "Needs attention" | "Finished" | "Failed";
 
 type Row = {
   tr: HTMLTableRowElement;
@@ -105,7 +106,7 @@ function row(id: number) {
 function setStatus(row: Row, status: Status, detail = "") {
   row.status = status;
   row.statusText.textContent = detail ? `${status}: ${detail}` : status;
-  row.statusText.className = status === "Failed" ? "failed" : "";
+  row.statusText.className = status === "Failed" || status === "Needs attention" ? "failed" : "";
   if (status !== "Downloading") {
     row.speed.textContent = row.left.textContent = "";
     // A bar with no value keeps animating.
@@ -198,6 +199,7 @@ const names = (list: [number, Row][]) =>
 
 const canResume = ([, row]: [number, Row]) => row.unfinished && row.status !== "Downloading";
 const canStop = ([, row]: [number, Row]) => row.status === "Downloading";
+const canStartOver = ([, row]: [number, Row]) => row.status === "Needs attention";
 
 async function stop(chosen: () => [number, Row][]) {
   const losesProgress = ([, row]: [number, Row]) => !row.resumable && row.downloaded > 0;
@@ -218,6 +220,16 @@ function resume() {
   for (const [id, row] of selected().filter(canResume)) {
     void __TAURI__.core.invoke("resume", { id });
     if (!row.resumable) lose(row);
+    setStatus(row, "Downloading");
+  }
+}
+
+// For a file that changed on the server: drops what has downloaded, as the row's message says.
+function startOver() {
+  for (const [id, row] of selected().filter(canStartOver)) {
+    void __TAURI__.core.invoke("start_over", { id });
+    lose(row);
+    row.bar.removeAttribute("value");
     setStatus(row, "Downloading");
   }
 }
@@ -253,6 +265,7 @@ const actions = {
   resume: { label: "Resume", can: () => selected().some(canResume), run: resume },
   stop: { label: "Stop", can: () => selected().some(canStop), run: () => stop(selected) },
   "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows]) },
+  "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
 };
 
@@ -396,6 +409,10 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     if (!current.resumable) lose(current);
     setStatus(current, "Stopped");
     announce(`${name.textContent}: stopped`);
+  } else if (payload.type === "changed") {
+    const why = "the file on the server has changed";
+    setStatus(current, "Needs attention", `${why}. Start over or Delete, which both remove what has downloaded. Resume checks again.`);
+    announce(`${name.textContent}: needs attention, ${why}`);
   } else if (payload.type === "finished") {
     current.unfinished = false;
     bar.max = bar.value = 1;

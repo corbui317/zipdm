@@ -18,6 +18,9 @@ pub struct Record {
     /// When the link was added, in seconds since 1970; 0 in a record saved before this was kept.
     #[serde(default)]
     pub added: u64,
+    /// Stopped because the server has a different file now.
+    #[serde(default)]
+    pub changed: bool,
     /// `None` until the server has first answered; the fields below mean nothing until then.
     pub name: Option<String>,
     pub temporary: Option<PathBuf>,
