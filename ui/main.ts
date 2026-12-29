@@ -5,6 +5,7 @@ type Download = { id: number } & (
   | { type: "progress"; downloaded: number; total: number | null; speed: number }
   | { type: "finished"; path: string; marked: boolean }
   | { type: "paused" }
+  | { type: "retrying" }
   | { type: "removed" }
   | { type: "changed" }
   | { type: "failed"; message: string; resumable: boolean }
@@ -197,6 +198,11 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     setStopped(current, true);
     status.textContent = current.progress ? `Paused — ${current.progress}` : "Paused";
     announce.textContent = `${name.textContent}: paused`;
+  } else if (payload.type === "retrying") {
+    setStopped(current, false);
+    status.className = "";
+    status.textContent = current.progress ? `Retrying — ${current.progress}` : "Retrying";
+    announce.textContent = `${name.textContent}: retrying`;
   } else if (payload.type === "changed") {
     setStopped(current, true);
     current.changed = true;
