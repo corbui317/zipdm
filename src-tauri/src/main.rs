@@ -1,12 +1,14 @@
 // No console window behind the app in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod notify;
+
 use std::path::PathBuf;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_updater::{Update, UpdaterExt};
-use zipdm_engine::Engine;
+use zipdm_engine::{Engine, Event};
 
 #[tauri::command]
 async fn add(
@@ -75,6 +77,34 @@ async fn trash(id: u64, engine: State<'_, Engine>) -> Result<bool, String> {
 #[tauri::command]
 fn start_over(id: u64, engine: State<Engine>) {
     engine.start_over(id);
+}
+
+// By id, so only a file zipdm itself downloaded can be opened.
+#[tauri::command]
+async fn open_file(id: u64, engine: State<'_, Engine>) -> Result<(), String> {
+    open(engine.finished_path(id), false).await
+}
+
+#[tauri::command]
+async fn show_in_folder(id: u64, engine: State<'_, Engine>) -> Result<(), String> {
+    open(engine.finished_path(id), true).await
+}
+
+async fn open(path: Option<PathBuf>, in_folder: bool) -> Result<(), String> {
+    let path = path.ok_or("That download hasn't finished.")?;
+    tauri::async_runtime::spawn_blocking(move || notify::open(&path, in_folder))
+        .await
+        .map_err(|_| "Couldn't open it.")?
+}
+
+#[tauri::command]
+fn notifications(app: AppHandle) -> bool {
+    notify::on(&app)
+}
+
+#[tauri::command]
+fn set_notifications(on: bool, app: AppHandle) -> Result<(), String> {
+    notify::set(&app, on)
 }
 
 async fn find_update(app: &AppHandle) -> Result<Option<Update>, String> {
@@ -183,6 +213,10 @@ fn main() {
             start_queue,
             stop_queue,
             set_limit,
+            open_file,
+            show_in_folder,
+            notifications,
+            set_notifications,
             verify,
             check_update,
             install_update
@@ -195,6 +229,15 @@ fn main() {
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = events.recv().await {
+                    if let Event::Finished {
+                        id,
+                        path,
+                        marked,
+                        earlier: false,
+                    } = &event
+                    {
+                        notify::finished(&app, *id, path, *marked);
+                    }
                     let _ = app.emit("download", event);
                 }
             });

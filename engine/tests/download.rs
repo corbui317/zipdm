@@ -1854,3 +1854,21 @@ async fn starting_the_queue_again_stops_calling_a_download_stopped() {
     engine.start_queue().unwrap();
     queued(&mut events, second, false).await;
 }
+
+/// Open and Show in folder ask the engine where a download went, so no path comes from the page.
+#[tokio::test]
+async fn a_finished_download_can_be_found_by_its_id() {
+    let server = Server::start(vec![("/file.bin", Reply::ok(content(100)))]).await;
+    let folder = Folder::new("found");
+    let (engine, mut events) = folder.engine();
+
+    let id = engine.add(&server.url("/file.bin"), folder.0.clone()).unwrap();
+    assert_eq!(engine.finished_path(id), None);
+    let mut seen = Vec::new();
+    while !seen.last().is_some_and(finished) {
+        seen.push(next(&mut events).await);
+    }
+
+    assert_eq!(engine.finished_path(id), Some(folder.0.join("file.bin")));
+    assert_eq!(engine.finished_path(id + 1), None);
+}
