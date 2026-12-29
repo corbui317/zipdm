@@ -64,6 +64,8 @@ enum Command {
     Pause,
     Resume,
     Remove,
+    /// Save and stop, because zipdm is quitting.
+    Close,
     /// Say again what this download is, for an interface that has just started listening.
     Show,
 }
@@ -176,6 +178,18 @@ impl Engine {
         self.send(id, Command::Remove);
     }
 
+    /// Stops every download and returns once each has saved its progress. They are not marked as
+    /// paused, so [`Engine::restore`] carries them on.
+    pub async fn close(&self) {
+        let downloads: Vec<_> = self.downloads.lock().unwrap().values().cloned().collect();
+        for download in &downloads {
+            let _ = download.send(Command::Close);
+        }
+        for download in &downloads {
+            download.closed().await;
+        }
+    }
+
     fn send(&self, id: u64, command: Command) {
         if let Some(download) = self.downloads.lock().unwrap().get(&id) {
             let _ = download.send(command);
@@ -276,7 +290,7 @@ impl Download {
                     Some(Command::Remove) if self.removed() => return,
                     Some(Command::Show) => self.announce(),
                     Some(Command::Pause | Command::Remove) => {}
-                    None => return,
+                    Some(Command::Close) | None => return,
                 }
                 continue;
             }
@@ -399,7 +413,7 @@ impl Download {
                     Some(Command::Remove) => return End::Removed,
                     Some(Command::Resume) => {}
                     Some(Command::Show) => self.show(),
-                    None => return End::Closed,
+                    Some(Command::Close) | None => return End::Closed,
                 },
                 _ = tick.tick() => {
                     let now = self.record.lock().unwrap().downloaded();

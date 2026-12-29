@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use zipdm_engine::Engine;
 
@@ -79,8 +81,54 @@ async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
     zipdm_engine::verify(&path, &checksum).await
 }
 
+/// Brings the window back from the tray, or forward if it's already open.
+fn show(app: &AppHandle) {
+    // A Mac gets its Dock icon back along with the window.
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// The icon in the Windows tray or the Mac menu bar, where zipdm lives while its window is closed.
+fn tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let open = MenuItem::with_id(app, "open", "Open zipdm", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit zipdm", true, None::<&str>)?;
+    TrayIconBuilder::new()
+        .icon(app.default_window_icon().ok_or("zipdm has no icon")?.clone())
+        .tooltip("zipdm")
+        .menu(&Menu::with_items(app, &[&open, &quit])?)
+        // A Mac opens the menu on a click; on Windows that is the right button, and the left one reopens.
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            let left = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            );
+            if left && !cfg!(target_os = "macos") {
+                show(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
+        // First, so a second copy hands over to the running one before doing anything else.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             add,
@@ -96,6 +144,7 @@ fn main() {
             // Fails when zipdm is already running, which ends this second copy.
             let (engine, mut events) = Engine::new(app.path().app_data_dir()?.join("downloads"))?;
             app.manage(engine);
+            tray(app)?;
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = events.recv().await {
@@ -104,6 +153,29 @@ fn main() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("zipdm couldn't start");
+        .on_window_event(|window, event| {
+            // Closing only hides the window, so downloads carry on.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                #[cfg(target_os = "macos")]
+                let _ = window
+                    .app_handle()
+                    .set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("zipdm couldn't start")
+        .run(|app, event| match event {
+            // Every way of quitting ends here: the tray menu, Cmd+Q, the Dock and restarting to update.
+            RunEvent::Exit => {
+                if let Some(engine) = app.try_state::<Engine>() {
+                    tauri::async_runtime::block_on(engine.close());
+                }
+            }
+            // Opening zipdm again on a Mac asks the running one, without starting a second copy.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => show(app),
+            _ => {}
+        });
 }
