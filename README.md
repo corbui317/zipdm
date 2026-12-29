@@ -41,6 +41,7 @@ Then push a version tag, such as `git tag v0.2.0 && git push origin v0.2.0`. Git
 ```sh
 cargo test -p zipdm-engine   # engine only
 cargo test --workspace       # everything; run `npm run build:ui` first
+npm run test:ui              # interface selection logic; run `npm run build:ui` first
 ```
 
 Engine tests use the engine's public interface against a local server (`engine/tests/server`) that can be told to misbehave. They never use the internet. GitHub builds and tests every push on Windows.

@@ -12,7 +12,9 @@ svg { width: 14px; height: 14px; fill: currentColor; }
 #scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 6px 8px; border-bottom: 1px solid #8884; text-align: left; vertical-align: top; white-space: nowrap; }
-tbody tr { user-select: none; cursor: default; }
+tbody tr { -webkit-user-select: none; user-select: none; cursor: default; }
+/* Paths and error messages stay copyable. */
+.extra, td:nth-child(4) { -webkit-user-select: text; user-select: text; }
 tbody tr[aria-selected="true"] { background: #3b82f640; }
 td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 10em; width: 100%; }
 td form { display: flex; gap: 4px; margin-top: 4px; }

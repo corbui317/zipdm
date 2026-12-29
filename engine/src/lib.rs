@@ -294,7 +294,8 @@ impl Download {
                 }
                 End::Gone => {
                     let _ = std::fs::remove_file(&self.path);
-                    return;
+                    // Or the interface would show it as downloading for good.
+                    return self.emit(Event::Removed { id });
                 }
                 End::Paused => {
                     keep = true;

@@ -729,6 +729,25 @@ async fn the_date_added_is_reported_and_survives_reopening() {
 }
 
 #[tokio::test]
+async fn a_download_that_finished_just_before_a_crash_leaves_the_list() {
+    let folder = Folder::new("gone");
+    std::fs::create_dir_all(folder.state()).unwrap();
+    // The record a crash leaves between the file's last rename and the record's removal.
+    let record = format!(
+        r#"{{"link":"http://127.0.0.1:1/a","folder":{folder:?},"streams":1,"paused":false,"name":"a",
+        "temporary":{temporary:?},"total":1,"version":[null,null,null],"resumable":true,
+        "parts":[{{"start":0,"end":1,"done":1}}]}}"#,
+        folder = folder.0,
+        temporary = folder.0.join("a.zipdm-part"),
+    );
+    std::fs::write(folder.state().join("7.json"), record).unwrap();
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    let seen = until(&mut events, |event| matches!(event, Event::Removed { .. })).await;
+    assert_eq!(seen.last(), Some(&Event::Removed { id: 7 }));
+}
+
+#[tokio::test]
 async fn resuming_never_joins_a_different_version_of_the_file() {
     for parts in [Parts::Changed, Parts::Refused] {
         // Four streams refused at first leave one, which is what gets paused.
