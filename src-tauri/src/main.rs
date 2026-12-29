@@ -45,6 +45,27 @@ fn remove(id: u64, engine: State<Engine>) {
     engine.remove(id);
 }
 
+/// Whether the queue is stopped, and how many downloads it runs at once.
+#[tauri::command]
+fn queue(engine: State<Engine>) -> (bool, usize) {
+    engine.queue()
+}
+
+#[tauri::command]
+fn start_queue(engine: State<Engine>) -> Result<(), String> {
+    engine.start_queue()
+}
+
+#[tauri::command]
+fn stop_queue(engine: State<Engine>) -> Result<(), String> {
+    engine.stop_queue()
+}
+
+#[tauri::command]
+fn set_limit(limit: usize, engine: State<Engine>) -> Result<(), String> {
+    engine.set_limit(limit)
+}
+
 /// Moves a finished file to the Recycle Bin or Trash. False when it is no longer there.
 #[tauri::command]
 async fn trash(id: u64, engine: State<'_, Engine>) -> Result<bool, String> {
@@ -158,6 +179,10 @@ fn main() {
             remove,
             trash,
             start_over,
+            queue,
+            start_queue,
+            stop_queue,
+            set_limit,
             verify,
             check_update,
             install_update

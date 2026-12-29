@@ -15,6 +15,12 @@ pub struct Record {
     pub folder: PathBuf,
     pub streams: usize,
     pub paused: bool,
+    /// Started by hand, so it runs even while the queue is stopped.
+    #[serde(default)]
+    pub forced: bool,
+    /// Stopped along with the queue.
+    #[serde(default)]
+    pub held: bool,
     /// When the link was added, in seconds since 1970; 0 in a record saved before this was kept.
     #[serde(default)]
     pub added: u64,

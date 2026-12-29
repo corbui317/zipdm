@@ -2,11 +2,13 @@
 
 mod checksum;
 mod name;
+mod queue;
 mod record;
 
 pub use checksum::verify;
 
 use bytes::Bytes;
+use queue::{Queue, Slot};
 use record::{Part, Record, Shared};
 use reqwest::{header, Response, StatusCode};
 
@@ -53,6 +55,12 @@ pub enum Event {
     Paused {
         id: u64,
     },
+    /// Waiting for the queue to start it.
+    Queued {
+        id: u64,
+        /// It was running when the queue was stopped.
+        held: bool,
+    },
     Removed {
         id: u64,
     },
@@ -84,6 +92,8 @@ pub enum Event {
 
 enum Command {
     Pause,
+    /// Stop, because the queue was stopped. Starting the queue carries on.
+    Hold,
     Resume,
     Remove,
     /// Save and stop, because zipdm is quitting.
@@ -98,11 +108,17 @@ pub struct Engine {
     events: mpsc::UnboundedSender<Event>,
     state: PathBuf,
     next_id: AtomicU64,
-    running: Arc<AtomicUsize>,
+    queue: Arc<Queue>,
     streams: AtomicUsize,
     downloads: Mutex<HashMap<u64, mpsc::UnboundedSender<Command>>>,
     /// Held so that a second zipdm can't write to the same downloads.
     _lock: std::fs::File,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 impl Engine {
@@ -133,8 +149,8 @@ impl Engine {
             client,
             events,
             next_id: AtomicU64::new(record::ids(&state).max().unwrap_or(0) + 1),
+            queue: Arc::new(Queue::load(state.join("queue.settings"))),
             state,
-            running: Arc::default(),
             streams: AtomicUsize::new(8),
             downloads: Mutex::default(),
             _lock: lock,
@@ -144,7 +160,39 @@ impl Engine {
 
     /// How many downloads are under way: not paused, waiting to retry, finished or failed.
     pub fn running(&self) -> usize {
-        self.running.load(Ordering::SeqCst)
+        self.queue.running()
+    }
+
+    /// Whether the queue is stopped, and how many downloads it runs at once.
+    pub fn queue(&self) -> (bool, usize) {
+        let settings = self.queue.settings();
+        (settings.stopped, settings.limit)
+    }
+
+    /// How many downloads the queue runs at once, from 1 to 32. Ones already running carry on.
+    pub fn set_limit(&self, limit: usize) -> Result<(), String> {
+        self.queue
+            .set(|settings| settings.limit = limit.clamp(1, 32))
+            .map_err(save_error)
+    }
+
+    /// Lets the queue start downloads again. Ones the user stopped stay stopped.
+    pub fn start_queue(&self) -> Result<(), String> {
+        self.queue
+            .set(|settings| settings.stopped = false)
+            .map_err(save_error)
+    }
+
+    /// Stops every running download, keeping what it has, and starts no more until `start_queue`.
+    pub fn stop_queue(&self) -> Result<(), String> {
+        let saved = self
+            .queue
+            .set(|settings| settings.stopped = true)
+            .map_err(save_error);
+        for download in self.downloads.lock().unwrap().values() {
+            let _ = download.send(Command::Hold);
+        }
+        saved
     }
 
     /// How many connections each download added from now on uses, from 1 to 32.
@@ -163,6 +211,8 @@ impl Engine {
             folder,
             streams: self.streams.load(Ordering::Relaxed),
             paused: false,
+            forced: false,
+            held: false,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
             error: None,
@@ -220,6 +270,7 @@ impl Engine {
     /// Stops every download and returns once each has saved its progress. They are not marked as
     /// paused, so [`Engine::restore`] carries them on.
     pub async fn close(&self) {
+        self.queue.close();
         let downloads: Vec<_> = self.downloads.lock().unwrap().values().cloned().collect();
         for download in &downloads {
             let _ = download.send(Command::Close);
@@ -243,17 +294,24 @@ impl Engine {
     fn spawn(&self, id: u64, record: Record, restored: bool) {
         let (commands, receiver) = mpsc::unbounded_channel();
         self.downloads.lock().unwrap().insert(id, commands);
-        // Counted here, not in the task, so it shows as soon as `add` returns.
-        let counted = (!record.paused && record.finished.is_none()).then(|| Counted::new(&self.running));
+        // Taken here, not in the task, so places go in the order of adding and show as soon as `add` returns.
+        let slot = if record.paused || record.finished.is_some() {
+            None
+        } else if record.forced {
+            Some(self.queue.force(id))
+        } else {
+            self.queue.join(id, false);
+            self.queue.take(id)
+        };
         let download = Download {
             id,
             client: self.client.clone(),
             events: self.events.clone(),
-            running: self.running.clone(),
+            queue: self.queue.clone(),
             path: record::path(&self.state, id),
             record: Arc::new(Mutex::new(record)),
         };
-        tokio::spawn(download.drive(receiver, restored, counted));
+        tokio::spawn(download.drive(receiver, restored, slot));
     }
 }
 
@@ -325,6 +383,8 @@ enum End {
     /// It had already finished before zipdm last stopped.
     Gone,
     Paused,
+    /// The queue was stopped.
+    Held,
     Removed,
     Changed,
     /// The engine was dropped.
@@ -337,7 +397,7 @@ struct Download {
     id: u64,
     client: reqwest::Client,
     events: mpsc::UnboundedSender<Event>,
-    running: Arc<AtomicUsize>,
+    queue: Arc<Queue>,
     /// Where the record is saved.
     path: PathBuf,
     record: Shared,
@@ -352,7 +412,7 @@ impl Download {
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut keep: bool,
         // Dropped before the event that says so, so whoever hears it already sees the lower count.
-        mut counted: Option<Counted>,
+        mut slot: Option<Slot>,
     ) {
         if keep {
             self.announce();
@@ -361,6 +421,8 @@ impl Download {
         // until it is paused or stopped some other way, and when trying a changed file again.
         let mut retrying = false;
         let mut tries = 0;
+        // True once it has said it is waiting for a place.
+        let mut queued = false;
         loop {
             let (paused, finished) = {
                 let record = self.record.lock().unwrap();
@@ -379,9 +441,12 @@ impl Download {
                 (retrying, tries) = (false, 0);
                 match commands.recv().await {
                     Some(Command::Resume) => {
-                        counted = Some(Counted::new(&self.running));
+                        slot = Some(self.queue.force(self.id));
+                        queued = false;
                         {
                             let mut record = self.record.lock().unwrap();
+                            record.forced = true;
+                            record.held = false;
                             record.paused = false;
                             retrying = record.changed;
                             record.changed = false;
@@ -391,9 +456,12 @@ impl Download {
                     Some(Command::Remove) if self.removed() => return,
                     Some(Command::StartOver) => match self.delete_partial() {
                         Ok(()) => {
-                            counted = Some(Counted::new(&self.running));
+                            slot = Some(self.queue.force(self.id));
+                            queued = false;
                             {
                                 let mut record = self.record.lock().unwrap();
+                                record.forced = true;
+                                record.held = false;
                                 record.start_over();
                                 record.paused = false;
                                 record.changed = false;
@@ -403,12 +471,87 @@ impl Download {
                         Err(error) => self.cant_delete(error),
                     },
                     Some(Command::Show) => self.announce(),
-                    Some(Command::Pause | Command::Remove) => {}
+                    Some(Command::Pause | Command::Hold | Command::Remove) => {}
                     Some(Command::Close) | None => return,
                 }
                 continue;
             }
             let id = self.id;
+            if slot.is_none() {
+                let forced = self.record.lock().unwrap().forced;
+                self.queue.join(id, forced);
+                let mut changes = self.queue.changes();
+                let command = match commands.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        slot = self.queue.take(id);
+                        if slot.is_some() {
+                            self.record.lock().unwrap().held = false;
+                            // Or it would go on showing as waiting until data arrived.
+                            if std::mem::take(&mut queued) {
+                                if retrying {
+                                    self.emit_retrying();
+                                } else {
+                                    self.show();
+                                }
+                            }
+                            continue;
+                        }
+                        if !queued {
+                            self.show();
+                            self.emit_queued();
+                            queued = true;
+                        }
+                        tokio::select! {
+                            command = commands.recv() => command,
+                            _ = changes.changed() => continue,
+                        }
+                    }
+                };
+                match command {
+                    Some(Command::Pause) => {
+                        keep = true;
+                        self.record.lock().unwrap().paused = true;
+                        self.queue.leave(id);
+                        self.save().await;
+                        self.emit(Event::Paused { id });
+                        queued = false;
+                    }
+                    Some(Command::Resume) => {
+                        slot = Some(self.queue.force(id));
+                        {
+                            let mut record = self.record.lock().unwrap();
+                            record.forced = true;
+                            record.held = false;
+                        }
+                        self.save().await;
+                        if std::mem::take(&mut queued) {
+                            self.show();
+                        }
+                    }
+                    Some(Command::Hold) => {
+                        self.record.lock().unwrap().forced = false;
+                        self.save().await;
+                    }
+                    Some(Command::Remove) => {
+                        if self.removed() {
+                            self.queue.leave(id);
+                            return;
+                        }
+                        self.queue.leave(id);
+                        queued = false;
+                    }
+                    Some(Command::Show) => {
+                        self.announce();
+                        self.emit_queued();
+                    }
+                    // Only a stopped download is offered it.
+                    Some(Command::StartOver) => {}
+                    Some(Command::Close) | None => return,
+                }
+                continue;
+            }
             let before = self.record.lock().unwrap().downloaded();
             let end = match self.run(&mut commands, retrying).await {
                 // A new link that has never answered may be a typo, so that fails straight away.
@@ -428,7 +571,7 @@ impl Download {
                     // shortcut: a crash or failed save just after the rename still drops it from the
                     // list (the file is kept); record the final name before renaming if that is seen.
                     self.save().await;
-                    drop(counted.take());
+                    drop(slot.take());
                     self.emit(Event::Finished {
                         id,
                         path,
@@ -437,7 +580,7 @@ impl Download {
                     });
                 }
                 End::Unnamed(message) => {
-                    drop(counted.take());
+                    drop(slot.take());
                     let _ = std::fs::remove_file(&self.path);
                     return self.emit(Event::Failed {
                         id,
@@ -454,11 +597,21 @@ impl Download {
                     keep = true;
                     self.record.lock().unwrap().paused = true;
                     self.save().await;
-                    drop(counted.take());
+                    drop(slot.take());
                     self.emit(Event::Paused { id });
                 }
+                End::Held => {
+                    keep = true;
+                    {
+                        let mut record = self.record.lock().unwrap();
+                        record.forced = false;
+                        record.held = true;
+                    }
+                    self.save().await;
+                    drop(slot.take());
+                }
                 End::Removed => {
-                    drop(counted.take());
+                    drop(slot.take());
                     if self.removed() {
                         return;
                     }
@@ -471,7 +624,7 @@ impl Download {
                         record.changed = true;
                     }
                     self.save().await;
-                    drop(counted.take());
+                    drop(slot.take());
                     self.emit(Event::Changed { id });
                 }
                 End::Closed => return self.save().await,
@@ -489,7 +642,7 @@ impl Download {
                     }
                     self.save().await;
                     // Waiting gives up its place.
-                    drop(counted.take());
+                    drop(slot.take());
                     self.emit_retrying();
                     let delay = tokio::time::sleep(backoff(tries));
                     tokio::pin!(delay);
@@ -504,8 +657,21 @@ impl Download {
                                     self.save().await;
                                     self.emit(Event::Paused { id });
                                 }
+                                Some(Command::Hold) => {
+                                    {
+                                        let mut record = self.record.lock().unwrap();
+                                        record.forced = false;
+                                        record.held = true;
+                                    }
+                                    self.save().await;
+                                }
+                                Some(Command::Resume) => {
+                                    slot = Some(self.queue.force(id));
+                                    self.record.lock().unwrap().forced = true;
+                                    self.save().await;
+                                }
                                 Some(Command::Remove) if self.removed() => return,
-                                Some(Command::Resume | Command::Remove) => {}
+                                Some(Command::Remove) => {}
                                 Some(Command::Show) => {
                                     self.announce();
                                     self.emit_retrying();
@@ -516,9 +682,6 @@ impl Download {
                             },
                         }
                         break;
-                    }
-                    if !self.record.lock().unwrap().paused {
-                        counted = Some(Counted::new(&self.running));
                     }
                 }
                 End::Failed(message) => {
@@ -534,7 +697,7 @@ impl Download {
                     } else {
                         let _ = self.discard();
                     }
-                    drop(counted.take());
+                    drop(slot.take());
                     self.emit(Event::Failed {
                         id,
                         message,
@@ -608,6 +771,7 @@ impl Download {
                 // Returning drops the transfer, which stops every stream.
                 command = commands.recv() => match command {
                     Some(Command::Pause) => return End::Paused,
+                    Some(Command::Hold) => return End::Held,
                     Some(Command::Remove) => return End::Removed,
                     Some(Command::Resume | Command::StartOver) => {}
                     Some(Command::Show) => {
@@ -918,6 +1082,11 @@ impl Download {
         } else if paused {
             self.emit(Event::Paused { id: self.id });
         }
+    }
+
+    fn emit_queued(&self) {
+        let held = self.record.lock().unwrap().held;
+        self.emit(Event::Queued { id: self.id, held });
     }
 
     fn emit_retrying(&self) {

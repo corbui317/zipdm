@@ -1593,3 +1593,172 @@ async fn a_finished_file_goes_to_the_trash_only_when_asked_and_only_if_it_is_sti
     engine.remove(id);
     assert_eq!(next(&mut events).await, Event::Removed { id });
 }
+
+/// Reads events until `id` says it is finished.
+async fn finish_of(events: &mut UnboundedReceiver<Event>, id: u64) {
+    loop {
+        if matches!(next(events).await, Event::Finished { id: done, .. } if done == id) {
+            return;
+        }
+    }
+}
+
+async fn queued(events: &mut UnboundedReceiver<Event>, id: u64, held: bool) {
+    loop {
+        if next(events).await == (Event::Queued { id, held }) {
+            return;
+        }
+    }
+}
+
+fn slow_files() -> Vec<(&'static str, Reply)> {
+    ["/a", "/b", "/c", "/d", "/e"]
+        .map(|path| (path, Reply::ok(content(150_000)).parts(Parts::Honest).slowly()))
+        .to_vec()
+}
+
+#[tokio::test]
+async fn only_so_many_run_at_once_and_the_next_starts_in_turn() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-limit");
+    let (engine, mut events) = folder.engine();
+    assert_eq!(engine.queue(), (false, 3));
+    for path in ["/a", "/b", "/c", "/d", "/e"] {
+        engine.add(&server.url(path), folder.0.clone()).unwrap();
+    }
+    assert_eq!(engine.running(), 3);
+
+    let (mut waiting, mut done) = (Vec::new(), Vec::new());
+    while done.len() < 5 {
+        match next(&mut events).await {
+            Event::Queued { id, .. } => waiting.push(id),
+            Event::Finished { id, .. } => done.push(id),
+            Event::Failed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+        assert!(engine.running() <= 3);
+    }
+    waiting.sort();
+    assert_eq!(waiting, [4, 5]);
+    done.sort();
+    assert_eq!(done, [1, 2, 3, 4, 5]);
+    assert_eq!(engine.running(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_or_stopped_download_gives_its_place_to_the_next() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-next");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(1).unwrap();
+    let missing = engine.add(&server.url("/missing"), folder.0.clone()).unwrap();
+    let stopped = engine.add(&server.url("/a"), folder.0.clone()).unwrap();
+    let last = engine.add(&server.url("/b"), folder.0.clone()).unwrap();
+
+    until(&mut events, |e| matches!(e, Event::Failed { id: 1, .. })).await;
+    assert_eq!(missing, 1);
+    progress_past(&mut events, 1).await;
+    engine.pause(stopped);
+    finish_of(&mut events, last).await;
+}
+
+#[tokio::test]
+async fn a_stopped_queue_holds_its_downloads_across_a_restart_and_leaves_stopped_ones() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-stop");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(2).unwrap();
+    let held = engine.add(&server.url("/a"), folder.0.clone()).unwrap();
+    let by_user = engine.add(&server.url("/b"), folder.0.clone()).unwrap();
+    until(&mut events, |e| matches!(e, Event::Progress { id: 2, .. })).await;
+    engine.pause(by_user);
+    until(&mut events, paused).await;
+
+    engine.stop_queue().unwrap();
+    queued(&mut events, held, true).await;
+    let later = engine.add(&server.url("/c"), folder.0.clone()).unwrap();
+    queued(&mut events, later, false).await;
+    assert_eq!(engine.running(), 0);
+    quit(engine, events).await;
+
+    let (engine, mut events) = folder.engine();
+    assert_eq!(engine.queue(), (true, 2));
+    engine.restore();
+    queued(&mut events, held, true).await;
+    assert_eq!(engine.running(), 0);
+
+    engine.start_queue().unwrap();
+    let mut done = Vec::new();
+    while done.len() < 2 {
+        if let Event::Finished { id, .. } = next(&mut events).await {
+            done.push(id);
+        }
+    }
+    done.sort();
+    assert_eq!(done, [held, later]);
+    assert_eq!(engine.running(), 0, "the one the user stopped started again");
+}
+
+#[tokio::test]
+async fn resuming_by_hand_starts_at_once_and_carries_on_after_a_restart() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-hand");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(1).unwrap();
+    engine.add(&server.url("/a"), folder.0.clone()).unwrap();
+    let second = engine.add(&server.url("/b"), folder.0.clone()).unwrap();
+    queued(&mut events, second, false).await;
+
+    // Beyond the limit.
+    engine.resume(second);
+    until(&mut events, |e| matches!(e, Event::Progress { id: 2, .. })).await;
+    assert_eq!(engine.running(), 2);
+
+    // With the queue stopped.
+    engine.stop_queue().unwrap();
+    queued(&mut events, second, true).await;
+    engine.resume(second);
+    until(&mut events, |e| matches!(e, Event::Progress { id: 2, .. })).await;
+    quit(engine, events).await;
+
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    assert_eq!(engine.running(), 1);
+    finish_of(&mut events, second).await;
+}
+
+#[tokio::test]
+async fn a_download_waiting_to_retry_lets_the_next_one_start() {
+    let cut = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
+    let other = Reply::ok(content(150_000)).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a", cut.clone())]).await;
+    let second = Server::start(vec![("/b", other)]).await;
+    let folder = Folder::new("queue-retry");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(1).unwrap();
+    let first = engine.add(&server.url("/a"), folder.0.clone()).unwrap();
+    let next_up = engine.add(&second.url("/b"), folder.0.clone()).unwrap();
+    until(&mut events, |e| {
+        matches!(
+            e,
+            Event::Progress {
+                downloaded: 50_000..,
+                ..
+            }
+        )
+    })
+    .await;
+
+    server.go_down();
+    until(&mut events, retrying).await;
+    until(&mut events, |e| matches!(e, Event::Progress { id: 2, .. })).await;
+    server.come_back();
+    // Its wait ends while the other still has the only place.
+    queued(&mut events, first, false).await;
+    finish_of(&mut events, next_up).await;
+    finish_of(&mut events, first).await;
+}

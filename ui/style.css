@@ -2,7 +2,7 @@
 body { margin: 16px; }
 body > form { display: flex; gap: 8px; }
 label { display: flex; align-items: center; gap: 4px; }
-#streams { flex: none; width: 4em; }
+#streams, #limit { flex: none; width: 4em; }
 input[type="checkbox"] { flex: none; }
 dialog label { margin-bottom: 12px; }
 label[hidden] { display: none; }

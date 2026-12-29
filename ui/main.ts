@@ -5,6 +5,7 @@ type Download = { id: number } & (
   | { type: "progress"; downloaded: number; total: number | null; speed: number; streams: Stream[] }
   | { type: "finished"; path: string; marked: boolean; earlier: boolean }
   | { type: "paused" }
+  | { type: "queued"; held: boolean }
   | { type: "retrying"; message: string }
   | { type: "removed" }
   | { type: "changed" }
@@ -43,6 +44,7 @@ const icons: Record<Kind, string> = {
 const form = document.querySelector("form")!;
 const input = document.querySelector("input")!;
 const streams = document.querySelector<HTMLInputElement>("#streams")!;
+const limit = document.querySelector<HTMLInputElement>("#limit")!;
 const error = document.querySelector("#error")!;
 const table = document.querySelector("tbody")!;
 const announcements = document.querySelector("#announce")!;
@@ -56,7 +58,7 @@ function announce(message: string) {
   while (announcements.childElementCount > 20) announcements.firstElementChild!.remove();
 }
 
-type Status = "Downloading" | "Retrying" | "Stopped" | "Needs attention" | "Finished" | "Failed";
+type Status = "Queued" | "Downloading" | "Retrying" | "Stopped" | "Needs attention" | "Finished" | "Failed";
 
 type Row = {
   tr: HTMLTableRowElement;
@@ -253,23 +255,51 @@ function ask(question: string, action: string, option = "") {
 const names = (list: [number, Row][]) =>
   list.length === 1 ? list[0][1].name.textContent : `${list.length} downloads`;
 
-const canStop = ([, row]: [number, Row]) => row.status === "Downloading" || row.status === "Retrying";
-const canResume = (entry: [number, Row]) => entry[1].unfinished && !canStop(entry);
+const isRunning = ([, row]: [number, Row]) => row.status === "Downloading" || row.status === "Retrying";
+const canStop = (entry: [number, Row]) => isRunning(entry) || entry[1].status === "Queued";
+const canResume = (entry: [number, Row]) => entry[1].unfinished && !isRunning(entry);
 const canStartOver = ([, row]: [number, Row]) => row.status === "Needs attention";
 
-async function stop(chosen: () => [number, Row][]) {
-  const losesProgress = ([, row]: [number, Row]) => !row.resumable && row.downloaded > 0;
-  const losing = chosen().filter((entry) => canStop(entry) && losesProgress(entry));
+const losesProgress = ([, row]: [number, Row]) => !row.resumable && row.downloaded > 0;
+
+// Asks before throwing away what can't be resumed. Returns those asked about, or null if refused.
+async function mayLose(entries: [number, Row][]) {
+  const losing = entries.filter((entry) => canStop(entry) && losesProgress(entry));
   if (losing.length) {
     const question = `The server can't resume ${names(losing)}, so stopping loses what has downloaded.`;
-    if (!(await ask(question, "Stop"))) return;
+    if (!(await ask(question, "Stop"))) return null;
   }
+  return new Set(losing.map(([id]) => id));
+}
+
+// What the queue has stopped or may start, as the engine last had it.
+let queueStopped = false;
+
+async function setQueue(stopped: boolean) {
+  error.textContent = "";
+  // Stopped or started even if it couldn't be saved.
+  queueStopped = stopped;
+  refresh();
+  try {
+    await __TAURI__.core.invoke(stopped ? "stop_queue" : "start_queue", {});
+  } catch (refused) {
+    error.textContent = String(refused);
+  }
+}
+
+async function stopQueue() {
+  if (await mayLose([...rows].filter(isRunning))) await setQueue(true);
+}
+
+async function stop(chosen: () => [number, Row][], everything = false) {
+  const asked = await mayLose(chosen());
+  if (!asked) return;
   // Chosen again, as a download may have ended meanwhile. One that only now has something to lose was
   // never asked about, so it carries on.
-  const asked = new Set(losing.map(([id]) => id));
-  for (const [id, row] of chosen().filter(canStop)) {
-    if (asked.has(id) || !losesProgress([id, row])) void __TAURI__.core.invoke("pause", { id });
-  }
+  const targets = chosen().filter((entry) => canStop(entry) && (asked.has(entry[0]) || !losesProgress(entry)));
+  // Before the rest, so that stopping one doesn't start the next.
+  if (everything) await setQueue(true);
+  for (const [id] of targets) void __TAURI__.core.invoke("pause", { id });
 }
 
 function resume() {
@@ -409,7 +439,9 @@ function clearFinished() {
 const actions = {
   resume: { label: "Resume", can: () => selected().some(canResume), run: resume },
   stop: { label: "Stop", can: () => selected().some(canStop), run: () => stop(selected) },
-  "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows]) },
+  "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows], true) },
+  "start-queue": { label: "Start queue", can: () => queueStopped, run: () => setQueue(false) },
+  "stop-queue": { label: "Stop queue", can: () => !queueStopped, run: stopQueue },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
   details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
@@ -568,6 +600,14 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     if (!current.resumable) lose(current);
     setStatus(current, "Stopped");
     announce(`${name.textContent}: stopped`);
+  } else if (payload.type === "queued") {
+    if (!current.resumable) lose(current);
+    setStatus(current, "Queued");
+    // Still "Queued" underneath, so it can be stopped for good or resumed.
+    if (payload.held) {
+      current.statusText.textContent = "Stopped: by Stop queue";
+      announce(`${name.textContent}: stopped with the queue`);
+    }
   } else if (payload.type === "retrying") {
     // It starts over, so there is nothing for Stop to warn about losing.
     if (!current.resumable) lose(current);
@@ -608,7 +648,19 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   if (payload.id === shown) showDetails();
 });
 
+[queueStopped, limit.valueAsNumber] = await __TAURI__.core.invoke<[boolean, number]>("queue", {});
+refresh();
 await __TAURI__.core.invoke("restore", {});
+
+limit.addEventListener("change", async () => {
+  if (!limit.validity.valid || !limit.value) return;
+  error.textContent = "";
+  try {
+    await __TAURI__.core.invoke("set_limit", { limit: limit.valueAsNumber });
+  } catch (refused) {
+    error.textContent = String(refused);
+  }
+});
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
