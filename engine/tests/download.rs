@@ -1777,7 +1777,12 @@ async fn a_network_drop_keeps_the_downloads_still_waiting_their_turn() {
     server.go_down();
     let mut waiting = Vec::new();
     while waiting.len() < 3 {
-        match next(&mut events).await {
+        let event = next(&mut events).await;
+        // Shown if this fails: it has gone quiet on Windows once.
+        if !matches!(event, Event::Progress { .. }) {
+            eprintln!("{event:?}");
+        }
+        match event {
             Event::Retrying { id, .. } if !waiting.contains(&id) => waiting.push(id),
             Event::Failed { message, .. } => panic!("thrown away: {message}"),
             _ => {}
