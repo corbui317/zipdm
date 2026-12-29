@@ -616,12 +616,13 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
 // A click on a notification: the window is already coming forward.
 await __TAURI__.event.listen<number[]>("reveal", ({ payload }) => {
   const found = payload.flatMap((id) => rows.get(id)?.tr ?? []);
-  if (!found.length) return;
+  // A question on screen is about the rows already selected.
+  if (!found.length || dialog.open) return;
   if (panel.open) panel.close();
   anchor = found[0];
   for (const tr of allRows()) tr.setAttribute("aria-selected", String(found.includes(tr)));
   found[0].scrollIntoView({ block: "nearest" });
-  if (!dialog.open) found[0].focus();
+  found[0].focus();
   refresh();
 });
 

@@ -207,11 +207,11 @@ fn main() {
                     if let Event::Finished {
                         id,
                         path,
+                        marked,
                         earlier: false,
-                        ..
                     } = &event
                     {
-                        notify::finished(&app, *id, path);
+                        notify::finished(&app, *id, path, *marked);
                     }
                     let _ = app.emit("download", event);
                 }

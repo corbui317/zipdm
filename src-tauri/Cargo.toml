@@ -18,6 +18,7 @@ zipdm-engine = { path = "../engine" }
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.9"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mac-notification-sys = "0.6.16"
