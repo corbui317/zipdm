@@ -1098,7 +1098,8 @@ async fn engine_process() {
     if saved || !folder.0.join("a.bin").exists() {
         while !matches!(
             events.recv().await.expect("engine stopped"),
-            Event::Finished { .. }
+            // Removed: it had already finished when it was killed.
+            Event::Finished { .. } | Event::Removed { .. }
         ) {}
     }
     // The parent owns the folder.
@@ -1596,31 +1597,58 @@ async fn a_finished_file_goes_to_the_trash_only_when_asked_and_only_if_it_is_sti
 
 /// Runs the engine on `a.bin` in another process, and returns whether it got to the end.
 fn run_engine(url: &str, folder: &Folder, kill_at: &str) -> bool {
-    std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .args(["engine_process", "--exact", "--ignored"])
         .env("CRASH_URL", url)
         .env("CRASH_FOLDER", &folder.0)
         .env("ZIPDM_KILL_AT", kill_at)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+        .stdout(std::process::Stdio::null());
+    if kill_at == "placeholder" {
+        command.env("ZIPDM_NO_HARD_LINKS", "1");
+    }
+    command.status().unwrap().success()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kill_at_either_end_of_a_download_leaves_no_extra_file() {
-    let body = content(100_000);
-    for (label, parts) in [("parts", Parts::Honest), ("whole", Parts::Ignored)] {
+    // An empty file too: it must not be mistaken for the empty one that holds a name.
+    for (size, label, parts) in [
+        (100_000, "parts", Parts::Honest),
+        (100_000, "whole", Parts::Ignored),
+        (100_000, "untagged", Parts::Untagged),
+        (0, "empty", Parts::Ignored),
+    ] {
+        let body = content(size);
         let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(parts))]).await;
-        for at in ["created", "linked"] {
+        for at in ["created", "placeholder", "linked", "renamed"] {
             let folder = Folder::new(&format!("kill-{at}-{label}"));
             let url = server.url("/a.bin");
             assert!(!run_engine(&url, &folder, at), "never reached {at}");
-            assert!(run_engine(&url, &folder, ""));
+            assert!(run_engine(&url, &folder, ""), "{at} {label}");
             assert_eq!(folder.names(), ["a.bin"], "{at} {label}");
             assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), body);
         }
     }
+}
+
+#[tokio::test]
+async fn a_link_someone_made_to_a_paused_download_isnt_taken_for_the_finished_file() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("linked-by-hand");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 130_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    std::fs::hard_link(folder.0.join("a.bin.zipdm-part"), folder.0.join("a.bin")).unwrap();
+
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
 }
 
 #[tokio::test(flavor = "multi_thread")]

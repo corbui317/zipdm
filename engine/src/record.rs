@@ -34,9 +34,12 @@ pub struct Record {
     pub version: [Option<Vec<u8>>; 3],
     pub resumable: bool,
     pub parts: Vec<Part>,
-    /// A temporary file about to be made, until `temporary` names it.
+    /// A file about to be made: the temporary one, or the empty one that holds the final name.
     #[serde(default)]
     pub creating: Option<PathBuf>,
+    /// All the data is on disk, and only the rename is left.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// The bytes from `start` up to `end`, the first `done` of which are written.
@@ -67,6 +70,7 @@ impl Record {
             let _ = std::fs::remove_file(temporary);
         }
         self.name = None;
+        self.complete = false;
         self.parts = Vec::new();
     }
 }
