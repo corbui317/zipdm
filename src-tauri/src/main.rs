@@ -86,7 +86,8 @@ async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(),
     app.restart()
 }
 
-// shortcut: trusts the path from our own page; look it up by download id once the engine keeps a list.
+// shortcut: trusts the path from our own page; look it up by download id, as `trash` does,
+// if the page ever shows anything it didn't write.
 #[tauri::command]
 async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
     zipdm_engine::verify(&path, &checksum).await

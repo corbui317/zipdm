@@ -363,6 +363,8 @@ impl Download {
                         record.temporary = None;
                     }
                     // Saved before it is announced, so what was heard of is still listed after a quit.
+                    // shortcut: a crash or failed save just after the rename still drops it from the
+                    // list (the file is kept); record the final name before renaming if that is seen.
                     self.save().await;
                     drop(counted.take());
                     self.emit(Event::Finished {

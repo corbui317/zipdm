@@ -55,7 +55,7 @@ type Row = {
   left: HTMLElement;
   added: HTMLElement;
   status: Status;
-  // The engine still holds it, so it can be resumed or has a partial file to delete.
+  // Not finished yet, so it can be resumed or has a partial file to delete.
   unfinished: boolean;
   resumable: boolean;
   downloaded: number;
@@ -255,12 +255,12 @@ function drop(id: number) {
   refresh();
 }
 
-const canClear = ([, row]: [number, Row]) => row.status === "Finished";
+const isFinished = ([, row]: [number, Row]) => row.status === "Finished";
 
 async function remove() {
   const chosen = selected();
   const partial = chosen.filter(([, row]) => row.unfinished);
-  const finished = chosen.filter(canClear);
+  const finished = chosen.filter(isFinished);
   let trashed = new Set<number>();
   if (partial.length || finished.length) {
     let question = `Delete ${names(partial)} and what has downloaded?`;
@@ -275,12 +275,14 @@ async function remove() {
   }
   error.textContent = "";
   for (const [id, row] of chosen) {
-    if (!row.unfinished && row.status !== "Finished") {
+    if (!row.unfinished && !isFinished([id, row])) {
       // A failed download with nothing kept: the engine has already forgotten it.
       announce(`${row.name.textContent}: removed`);
       drop(id);
       continue;
     }
+    // Clear finished or a second Delete may have taken it while an earlier file was moving.
+    if (!rows.has(id)) continue;
     if (trashed.has(id)) {
       try {
         const found = await __TAURI__.core.invoke<boolean>("trash", { id });
@@ -296,7 +298,7 @@ async function remove() {
 }
 
 function clearFinished() {
-  for (const [id] of [...rows].filter(canClear)) void __TAURI__.core.invoke("remove", { id });
+  for (const [id] of [...rows].filter(isFinished)) void __TAURI__.core.invoke("remove", { id });
 }
 
 // One entry for each button and menu item.
@@ -306,7 +308,7 @@ const actions = {
   "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows]) },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
-  "clear-finished": { label: "Clear finished", can: () => [...rows].some(canClear), run: clearFinished },
+  "clear-finished": { label: "Clear finished", can: () => [...rows].some(isFinished), run: clearFinished },
 };
 
 const toolbar = document.querySelector<HTMLElement>('[role="toolbar"]')!;
