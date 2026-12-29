@@ -12,7 +12,7 @@ Run `zipdm_<version>_x64-setup.exe` from the [latest release](https://github.com
 
 ### Mac
 
-Open `zipdm_<version>_aarch64.dmg` from the [latest release](https://github.com/corbui317/zipdm/releases/latest) and drag zipdm to Applications. It needs an Apple Silicon Mac. Apple hasn't notarized zipdm, so macOS blocks the first launch: try to open it, then go to **System Settings > Privacy & Security** and choose **Open Anyway**. macOS may also ask to let zipdm use your Downloads folder.
+Open `zipdm_<version>_aarch64.dmg` from the [latest release](https://github.com/corbui317/zipdm/releases/latest) and drag zipdm to Applications. It needs an Apple Silicon Mac. Apple hasn't notarized zipdm, so macOS blocks the first launch: try to open it, then go to **System Settings > Privacy & Security** and choose **Open Anyway**. macOS may also ask to let zipdm use your Downloads folder, and may ask again after an update.
 
 ## Layout
 

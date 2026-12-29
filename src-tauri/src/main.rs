@@ -45,7 +45,9 @@ async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(),
     // One may have started while the update was downloading.
     idle()?;
     update.install(installer).map_err(update_error)?;
-    // Windows never gets here: its installer closes zipdm and reopens it. A Mac has to do that itself.
+    // Windows never gets here: its installer closes zipdm and reopens it. A Mac has to do that itself,
+    // but not over a download started while a password prompt held up the install.
+    idle().map_err(|_| "The update is installed. Restart zipdm when your downloads finish.")?;
     app.restart()
 }
 

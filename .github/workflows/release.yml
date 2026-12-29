@@ -92,6 +92,8 @@ jobs:
           $setup = Get-Item built/windows/*-setup.exe
           $dmg = Get-Item built/macos/dmg/*.dmg
           $mac = Get-Item built/macos/macos/*.app.tar.gz
+          # gh silently drops a missing file.
+          if (-not $setup -or -not $dmg -or -not $mac) { throw "A build output is missing." }
           $platforms = @{}
           foreach ($pair in @(@("windows-x86_64", $setup), @("darwin-aarch64", $mac))) {
             $platform, $file = $pair
