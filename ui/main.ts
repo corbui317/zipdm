@@ -25,7 +25,7 @@ type NativeMenu = {
 import { pick as picked } from "./select.js";
 import { kindOf, type Kind } from "./filetype.js";
 
-// A page, with a mark for the file type cut out of it or drawn below the fold.
+// One 16x16 path per file type, mostly a page with a mark on it.
 const page = "M3 1h7l3 3v11H3zM4.5 2.5v11h7V5H9V2.5z";
 const icons: Record<Kind, string> = {
   music: `${page}M9 6v4.6a1.7 1.7 0 1 1-1-1.5V6z`,
