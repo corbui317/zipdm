@@ -596,6 +596,59 @@ async fn quit(engine: Engine, mut events: UnboundedReceiver<Event>) {
     while events.recv().await.is_some() {}
 }
 
+#[tokio::test]
+async fn closing_stops_traffic_and_saves_progress_before_returning() {
+    let body = content(400_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("close");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(4);
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
+
+    tokio::time::timeout(Duration::from_secs(5), engine.close())
+        .await
+        .expect("close hung");
+    assert_eq!(engine.running(), 0);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent = server.sent();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.sent(), sent, "data still flowing after close");
+    drop(engine);
+
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    let seen = until(&mut events, finished).await;
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    let offsets = resumed_offsets(&server, body.len());
+    assert!(
+        offsets.len() == 4 && offsets.iter().all(|&o| o > 0),
+        "{offsets:?}"
+    );
+}
+
+#[tokio::test]
+async fn closing_returns_with_a_paused_download_which_stays_paused() {
+    let reply = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("close-paused");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+
+    tokio::time::timeout(Duration::from_secs(5), engine.close())
+        .await
+        .expect("close hung");
+    drop(engine);
+
+    let (engine, _events) = folder.engine();
+    engine.restore();
+    assert_eq!(engine.running(), 0);
+}
+
 /// Where each request after the first batch of `len` bytes in 4 streams began, within its part.
 fn resumed_offsets(server: &Server, len: usize) -> Vec<usize> {
     server.ranges()[4..]

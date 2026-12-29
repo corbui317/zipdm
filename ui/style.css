@@ -1,4 +1,4 @@
-:root { font: 14px system-ui, sans-serif; }
+:root { font: 14px system-ui, sans-serif; color-scheme: light dark; }
 body { margin: 16px; }
 body > form { display: flex; gap: 8px; }
 label { display: flex; align-items: center; gap: 4px; }
@@ -19,7 +19,7 @@ tbody tr[aria-selected="true"] { background: #3b82f640; }
 td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 10em; width: 100%; }
 td form { display: flex; gap: 4px; margin-top: 4px; }
 td input, td button { padding: 2px 6px; }
-td:nth-child(4) { white-space: normal; min-width: 13em; }
+td:nth-child(4) { white-space: normal; min-width: 10em; }
 td:last-child { white-space: normal; min-width: 5em; }
 progress { width: 6em; }
 dialog { max-width: 28em; }
@@ -28,4 +28,9 @@ dialog p { overflow-wrap: anywhere; }
 #error:empty { display: none; }
 #error, .failed { color: #c0392b; }
 .matched { color: #1e8449; }
+/* Lighter, to stay readable on a dark background. */
+@media (prefers-color-scheme: dark) {
+  #error, .failed { color: #ff8a7a; }
+  .matched { color: #5fd38d; }
+}
 #announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

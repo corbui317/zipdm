@@ -10,6 +10,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # The config's `plugins` section expands to serde_json in generate_context!.
 serde_json = "1"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2.14"
 zipdm-engine = { path = "../engine" }
