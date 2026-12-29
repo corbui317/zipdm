@@ -971,9 +971,12 @@ impl Download {
                     let mut record = self.record.lock().unwrap();
                     record.parts.truncate(1);
                     record.parts[0].end = size;
-                    // shortcut: with one stream this goes unnoticed until a resume is refused.
+                    // shortcut: with one stream this is only learned on resume, so the first Stop isn't
+                    // warned; ask for a second part up front if such servers turn up.
                     let whole_only = matches!(refusal, Refusal::WholeFile);
-                    record.resumable &= !whole_only;
+                    if whole_only {
+                        record.resumable = false;
+                    }
                     drop(record);
                     if whole_only {
                         self.show();
@@ -1014,6 +1017,16 @@ impl Download {
         let first = get(&self.client, url, Some(range)).await?;
         if changed(&first, &record.version, total) {
             return Err(Error::Changed);
+        }
+        // The very same file, whole: this server only sends from the start, so the next try does that.
+        let whole = first.status() == StatusCode::OK
+            && first.content_length() == Some(total)
+            && version(&first) == record.version;
+        if whole {
+            self.record.lock().unwrap().resumable = false;
+            self.show();
+            let message = "The server can't resume this download, so it is starting over.".to_string();
+            return Err(Error::Lost(message));
         }
         if content_range(&first) != Some((from, to - 1, total)) {
             let status = first.status();
