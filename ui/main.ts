@@ -64,6 +64,7 @@ type Row = {
   tr: HTMLTableRowElement;
   icon: SVGPathElement;
   name: HTMLElement;
+  cantResume: HTMLElement;
   // Under the name: where a finished file went.
   extra: HTMLElement;
   size: HTMLElement;
@@ -104,6 +105,7 @@ function row(id: number) {
       tr,
       icon: cells[0].querySelector("path")!,
       name: document.createElement("div"),
+      cantResume: document.createElement("div"),
       extra: document.createElement("div"),
       size: cells[1],
       bar: document.createElement("progress"),
@@ -123,7 +125,8 @@ function row(id: number) {
       streams: [],
     };
     made.extra.className = "extra";
-    cells[0].append(made.name, made.extra);
+    made.cantResume.textContent = "Can't resume";
+    cells[0].append(made.name, made.cantResume, made.extra);
     made.bar.value = 0;
     cells[2].append(made.bar, made.percent);
     made.added.textContent = date(Date.now() / 1000);
@@ -149,6 +152,7 @@ function setStatus(row: Row, status: Status, detail = "") {
   row.status = status;
   row.statusText.textContent = detail ? `${status}: ${detail}` : status;
   row.statusText.className = status === "Failed" || status === "Needs attention" ? "failed" : "";
+  row.cantResume.hidden = !(row.unfinished && row.resumable === false);
   if (status !== "Downloading") {
     row.speed.textContent = row.left.textContent = "";
     // A bar with no value keeps animating.

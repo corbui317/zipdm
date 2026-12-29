@@ -967,11 +967,17 @@ impl Download {
                 }
                 // shortcut: a file replaced in this first moment isn't noticed until a resume;
                 // check here too if that happens in practice.
-                Err(_) => {
+                Err(refusal) => {
                     let mut record = self.record.lock().unwrap();
                     record.parts.truncate(1);
                     record.parts[0].end = size;
+                    // shortcut: with one stream this goes unnoticed until a resume is refused.
+                    let whole_only = matches!(refusal, Refusal::WholeFile);
+                    record.resumable &= !whole_only;
                     drop(record);
+                    if whole_only {
+                        self.show();
+                    }
                     let _ = decide.send(size - spans[0].1);
                 }
             }
@@ -1025,7 +1031,7 @@ impl Download {
         let spans = others.iter().map(|&(_, from, to)| (from, to));
         let open = |spans| open_parts(&self.client, url.clone(), record.version.clone(), spans, total);
         let opened = open(spans.collect::<Vec<_>>().into_iter()).await;
-        if let Err(true) = opened {
+        if let Err(Refusal::Changed) = opened {
             return Err(Error::Changed);
         }
         if let Ok(parts) = opened {
@@ -1046,8 +1052,8 @@ impl Download {
                             break part;
                         }
                     }
-                    Err(true) => return Err(Error::Changed),
-                    Err(false) => {}
+                    Err(Refusal::Changed) => return Err(Error::Changed),
+                    Err(_) => {}
                 }
                 tries -= 1;
                 if tries == 0 {
@@ -1417,9 +1423,16 @@ fn changed(response: &Response, expected: &[Option<Vec<u8>>; 3], total: u64) -> 
     }
 }
 
+/// Why the server didn't send the parts asked for.
+enum Refusal {
+    Changed,
+    /// It sent the whole file again instead, so it can only send from the start.
+    WholeFile,
+    Other,
+}
+
 /// Asks for every span at once. An error unless the server sends each one exactly, with the same size,
 /// date and tag as the first response (a server that sends no date or tag is compared on size alone).
-/// The error is true when the file has changed.
 /// shortcut: one refusal means one stream; keep the accepted ones when strict servers prove common.
 async fn open_parts(
     client: &reqwest::Client,
@@ -1427,7 +1440,7 @@ async fn open_parts(
     expected: [Option<Vec<u8>>; 3],
     spans: impl Iterator<Item = (u64, u64)>,
     total: u64,
-) -> Result<Vec<(u64, u64, Response)>, bool> {
+) -> Result<Vec<(u64, u64, Response)>, Refusal> {
     let mut requests = JoinSet::new();
     for (start, end) in spans {
         let (client, url) = (client.clone(), url.clone());
@@ -1441,12 +1454,15 @@ async fn open_parts(
     // A server that queues extra connections instead of refusing them must not stall the download.
     let answers = async {
         while let Some(answer) = requests.join_next().await {
-            let (start, end, response) = answer.ok().flatten().ok_or(false)?;
+            let (start, end, response) = answer.ok().flatten().ok_or(Refusal::Other)?;
             if changed(&response, &expected, total) {
-                return Err(true);
+                return Err(Refusal::Changed);
+            }
+            if response.status() == StatusCode::OK {
+                return Err(Refusal::WholeFile);
             }
             if content_range(&response) != Some((start, end - 1, total)) {
-                return Err(false);
+                return Err(Refusal::Other);
             }
             parts.push((start, end, response));
         }
@@ -1454,7 +1470,7 @@ async fn open_parts(
     };
     tokio::time::timeout(Duration::from_secs(10), answers)
         .await
-        .unwrap_or(Err(false))
+        .unwrap_or(Err(Refusal::Other))
 }
 
 /// True when the body is a packed form of the file that we didn't ask for.

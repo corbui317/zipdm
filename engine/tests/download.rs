@@ -1946,3 +1946,19 @@ async fn a_finished_download_can_be_found_by_its_id() {
     assert_eq!(engine.finished_path(id), Some(folder.0.join("file.bin")));
     assert_eq!(engine.finished_path(id + 1), None);
 }
+
+#[tokio::test]
+async fn a_server_that_sends_only_from_the_start_is_found_out_and_cant_be_resumed() {
+    let body = content(100_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Ignored))]).await;
+    let folder = Folder::new("ignores-parts");
+
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+
+    let last = events.iter().rev().find_map(|e| match e {
+        Event::Started { resumable, .. } => Some(*resumable),
+        _ => None,
+    });
+    assert_eq!(last, Some(Some(false)), "{events:?}");
+    assert_eq!(std::fs::read(finished_path(&events)).unwrap(), body);
+}
