@@ -40,6 +40,12 @@ fn remove(id: u64, engine: State<Engine>) {
     engine.remove(id);
 }
 
+/// Moves a finished file to the Recycle Bin or Trash. False when it is no longer there.
+#[tauri::command]
+async fn trash(id: u64, engine: State<'_, Engine>) -> Result<bool, String> {
+    engine.trash(id).await
+}
+
 #[tauri::command]
 fn start_over(id: u64, engine: State<Engine>) {
     engine.start_over(id);
@@ -80,7 +86,8 @@ async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(),
     app.restart()
 }
 
-// shortcut: trusts the path from our own page; look it up by download id once the engine keeps a list.
+// shortcut: trusts the path from our own page; look it up by download id, as `trash` does,
+// if the page ever shows anything it didn't write.
 #[tauri::command]
 async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
     zipdm_engine::verify(&path, &checksum).await
@@ -144,6 +151,7 @@ fn main() {
             pause,
             resume,
             remove,
+            trash,
             start_over,
             verify,
             check_update,

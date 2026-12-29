@@ -57,6 +57,8 @@ pub enum Event {
         path: PathBuf,
         /// False when the file couldn't be marked as from the internet, so the system won't warn.
         marked: bool,
+        /// Said again about a download that finished earlier, so it isn't news.
+        earlier: bool,
     },
     Failed {
         id: u64,
@@ -90,7 +92,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// An engine that keeps its unfinished downloads in the folder `state`.
+    /// An engine that keeps its list of downloads in the folder `state`.
     pub fn new(state: PathBuf) -> Result<(Engine, mpsc::UnboundedReceiver<Event>), String> {
         std::fs::create_dir_all(&state).map_err(save_error)?;
         let lock = std::fs::File::create(state.join("lock")).map_err(save_error)?;
@@ -149,6 +151,7 @@ impl Engine {
             paused: false,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
+            finished: None,
             name: None,
             temporary: None,
             total: None,
@@ -161,7 +164,7 @@ impl Engine {
         Ok(id)
     }
 
-    /// Brings back the unfinished downloads from before: paused ones stay paused, the rest carry on.
+    /// Brings back the downloads from before: finished and paused ones stay so, the rest carry on.
     /// Must be called inside a Tokio runtime.
     pub fn restore(&self) {
         for (id, record) in record::load_all(&self.state) {
@@ -182,9 +185,21 @@ impl Engine {
         self.send(id, Command::Resume);
     }
 
-    /// Forgets an unfinished download and deletes its temporary file.
+    /// Forgets a download and deletes its temporary file. A finished file is left alone.
     pub fn remove(&self, id: u64) {
         self.send(id, Command::Remove);
+    }
+
+    /// Moves a finished download's file to the Recycle Bin or Trash, never deleting it outright. The
+    /// download stays listed until `remove`. False when the file is no longer there.
+    pub async fn trash(&self, id: u64) -> Result<bool, String> {
+        let record = record::load(&record::path(&self.state, id));
+        let Some((path, size)) = record.and_then(|r| Some((r.finished.clone()?.0, r.downloaded()))) else {
+            return Err("That download hasn't finished.".to_string());
+        };
+        tokio::task::spawn_blocking(move || move_to_trash(&path, size))
+            .await
+            .map_err(|_| "Couldn't move the file to the trash.".to_string())?
     }
 
     /// Stops every download and returns once each has saved its progress. They are not marked as
@@ -214,7 +229,7 @@ impl Engine {
         let (commands, receiver) = mpsc::unbounded_channel();
         self.downloads.lock().unwrap().insert(id, commands);
         // Counted here, not in the task, so it shows as soon as `add` returns.
-        let counted = (!record.paused).then(|| Counted::new(&self.running));
+        let counted = (!record.paused && record.finished.is_none()).then(|| Counted::new(&self.running));
         let download = Download {
             id,
             client: self.client.clone(),
@@ -280,7 +295,7 @@ struct Download {
 }
 
 impl Download {
-    /// Lives as long as the download is unfinished, so only one place ever changes its files.
+    /// Lives as long as the download is listed, so only one place ever changes its files.
     /// `keep` is true once the download has outlived a pause or a restart: from then on a failure never
     /// throws it away, so being offline can't lose the link.
     async fn drive(
@@ -294,7 +309,19 @@ impl Download {
             self.announce();
         }
         loop {
-            let paused = self.record.lock().unwrap().paused;
+            let (paused, finished) = {
+                let record = self.record.lock().unwrap();
+                (record.paused, record.finished.is_some())
+            };
+            if finished {
+                match commands.recv().await {
+                    Some(Command::Remove) if self.removed() => return,
+                    Some(Command::Show) => self.announce(),
+                    Some(Command::Close) | None => return,
+                    Some(_) => {}
+                }
+                continue;
+            }
             if paused {
                 match commands.recv().await {
                     Some(Command::Resume) => {
@@ -330,9 +357,22 @@ impl Download {
             let end = self.run(&mut commands).await;
             match end {
                 End::Finished(path, marked) => {
+                    {
+                        let mut record = self.record.lock().unwrap();
+                        record.finished = Some((path.clone(), marked));
+                        record.temporary = None;
+                    }
+                    // Saved before it is announced, so what was heard of is still listed after a quit.
+                    // shortcut: a crash or failed save just after the rename still drops it from the
+                    // list (the file is kept); record the final name before renaming if that is seen.
+                    self.save().await;
                     drop(counted.take());
-                    let _ = std::fs::remove_file(&self.path);
-                    return self.emit(Event::Finished { id, path, marked });
+                    self.emit(Event::Finished {
+                        id,
+                        path,
+                        marked,
+                        earlier: false,
+                    });
                 }
                 End::Unnamed(message) => {
                     drop(counted.take());
@@ -719,11 +759,18 @@ impl Download {
 
     fn announce(&self) {
         self.show();
-        let (paused, changed) = {
+        let (paused, changed, finished) = {
             let record = self.record.lock().unwrap();
-            (record.paused, record.changed)
+            (record.paused, record.changed, record.finished.clone())
         };
-        if changed {
+        if let Some((path, marked)) = finished {
+            self.emit(Event::Finished {
+                id: self.id,
+                path,
+                marked,
+                earlier: true,
+            });
+        } else if changed {
             self.emit(Event::Changed { id: self.id });
         } else if paused {
             self.emit(Event::Paused { id: self.id });
@@ -1042,6 +1089,34 @@ async fn mark_from_internet(path: &Path) -> std::io::Result<()> {
 #[cfg(not(any(windows, target_os = "macos")))]
 async fn mark_from_internet(_path: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn move_to_trash(path: &Path, size: u64) -> Result<bool, String> {
+    let failed = |error: &dyn std::fmt::Display| format!("Couldn't move the file to the trash: {error}.");
+    let found = match std::fs::symlink_metadata(path) {
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(failed(&error)),
+    };
+    // Something else may have taken the name since. shortcut: a different file of the same size passes;
+    // compare the modified time too if that happens in practice.
+    if !found.is_file() || found.len() != size {
+        return Err(format!(
+            "{} has changed since it was downloaded, so it was left where it is.",
+            path.display()
+        ));
+    }
+    let context = trash::TrashContext::new();
+    // The default asks Finder, which needs the user's permission to control it.
+    #[cfg(target_os = "macos")]
+    let context = {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut context = context;
+        context.set_delete_method(DeleteMethod::NsFileManager);
+        context
+    };
+    context.delete(path).map_err(|error| failed(&error))?;
+    Ok(true)
 }
 
 fn save_error(error: std::io::Error) -> String {
