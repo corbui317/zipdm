@@ -19,7 +19,35 @@
       <button>Download</button>
     </form>
     <p id="error" role="alert"></p>
-    <p id="announce" role="status"></p>
-    <ul aria-label="Downloads"></ul>
+    <div id="announce" role="log"></div>
+    <div role="toolbar" aria-label="Download actions">
+      <button type="button" id="resume" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2l10 6-10 6z" /></svg>Resume</button>
+      <button type="button" id="stop" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h10v10H3z" /></svg>Stop</button>
+      <button type="button" id="stop-all" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4h8v8H1zM11 4h1.5v8H11zM13.5 4H15v8h-1.5z" /></svg>Stop all</button>
+      <button type="button" id="delete" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5h10l-1 10H4zM6 1h4l1 2h3v1.5H2V3h3z" /></svg>Delete</button>
+    </div>
+    <div id="scroll">
+      <table role="grid" aria-label="Downloads" aria-multiselectable="true">
+        <thead>
+          <tr>
+            <th scope="col">Name</th>
+            <th scope="col">Size</th>
+            <th scope="col">Progress</th>
+            <th scope="col">Status</th>
+            <th scope="col">Speed</th>
+            <th scope="col">Time left</th>
+            <th scope="col">Date added</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <dialog aria-labelledby="question">
+      <form method="dialog">
+        <p id="question"></p>
+        <button value="cancel" autofocus>Cancel</button>
+        <button value="ok" id="confirm"></button>
+      </form>
+    </dialog>
   </body>
 </html>

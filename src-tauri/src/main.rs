@@ -56,10 +56,10 @@ async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
 /// Downloads the update, checks its signature, then closes zipdm to install it.
 #[tauri::command]
 async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(), String> {
-    // Restarting would interrupt what is downloading. Paused downloads are saved and stay paused.
+    // Restarting would interrupt what is downloading. Stopped downloads are saved and stay stopped.
     let idle = || match engine.running() {
         0 => Ok(()),
-        _ => Err("Downloads are still running. Pause them, or update when they finish."),
+        _ => Err("Downloads are still running. Stop them, or update when they finish."),
     };
     idle()?;
     let update = find_update(&app).await?.ok_or("There's no update to install.")?;

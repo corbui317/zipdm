@@ -132,7 +132,8 @@ async fn progress_reaches_the_full_size() {
             id: 1,
             name: "a.bin".into(),
             total: Some(50_000),
-            resumable: false
+            resumable: false,
+            added: date_added(&events)
         }
     );
     let last = events.iter().rev().find(|e| matches!(e, Event::Progress { .. }));
@@ -693,6 +694,38 @@ async fn a_paused_download_stays_paused_after_reopening_and_can_be_removed() {
     engine.restore();
     quit(engine, events).await;
     assert_eq!(server.ranges().len(), requests);
+}
+
+fn date_added(events: &[Event]) -> u64 {
+    events
+        .iter()
+        .find_map(|event| match event {
+            Event::Started { added, .. } => Some(*added),
+            _ => None,
+        })
+        .expect("never started")
+}
+
+#[tokio::test]
+async fn the_date_added_is_reported_and_survives_reopening() {
+    let reply = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("added");
+    let (engine, mut events) = folder.engine();
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let before = now();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    let added = date_added(&[next(&mut events).await]);
+    assert!((before..=now()).contains(&added), "{added}");
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    quit(engine, events).await;
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    assert_eq!(date_added(&until(&mut events, paused).await), added);
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
-// A thin layer over the engine: send the link, show what comes back.
+// A thin layer over the engine: send the link, show what comes back, pass on what the user picks.
 
 type Download = { id: number } & (
-  | { type: "started"; name: string; total: number | null; resumable: boolean }
+  | { type: "started"; name: string; total: number | null; resumable: boolean; added: number }
   | { type: "progress"; downloaded: number; total: number | null; speed: number }
   | { type: "finished"; path: string; marked: boolean }
   | { type: "paused" }
@@ -12,83 +12,291 @@ type Download = { id: number } & (
 declare const __TAURI__: {
   core: { invoke<T>(command: string, args: object): Promise<T> };
   event: { listen<T>(event: string, handler: (e: { payload: T }) => void): Promise<unknown> };
+  menu: { Menu: { "new"(options: { items: object[] }): Promise<NativeMenu> } };
+};
+
+type NativeMenu = {
+  items(): Promise<{ setEnabled(enabled: boolean): Promise<void> }[]>;
+  popup(): Promise<void>;
 };
 
 const form = document.querySelector("form")!;
 const input = document.querySelector("input")!;
 const streams = document.querySelector<HTMLInputElement>("#streams")!;
 const error = document.querySelector("#error")!;
-// Screen readers hear the outcome, not every progress tick.
-const announce = document.querySelector("#announce")!;
-const list = document.querySelector("ul")!;
+const table = document.querySelector("tbody")!;
+const announcements = document.querySelector("#announce")!;
+
+// Screen readers hear outcomes, not every progress tick. Lines are added, so none is lost when
+// several downloads change at once.
+function announce(message: string) {
+  const line = document.createElement("div");
+  line.textContent = message;
+  announcements.append(line);
+  while (announcements.childElementCount > 20) announcements.firstElementChild!.remove();
+}
+
+// Later tickets add Queued, Retrying and Needs attention.
+type Status = "Downloading" | "Stopped" | "Finished" | "Failed";
+
 type Row = {
-  item: HTMLLIElement;
+  tr: HTMLTableRowElement;
   name: HTMLElement;
+  // Under the name: where a finished file went, and its checksum.
+  extra: HTMLElement;
+  size: HTMLElement;
   bar: HTMLProgressElement;
-  status: HTMLElement;
-  // Pause while running, Resume while stopped.
-  toggle: HTMLButtonElement;
-  remove: HTMLButtonElement;
+  percent: HTMLElement;
+  statusText: HTMLElement;
+  speed: HTMLElement;
+  left: HTMLElement;
+  added: HTMLElement;
+  status: Status;
+  // The engine still holds it, so it can be resumed or has a partial file to delete.
+  unfinished: boolean;
   resumable: boolean;
-  stopped: boolean;
-  progress: string;
+  downloaded: number;
 };
 const rows = new Map<number, Row>();
 
-function button(label: string) {
-  const made = document.createElement("button");
-  made.type = "button";
-  made.textContent = label;
-  return made;
+function date(seconds: number) {
+  return seconds ? new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) : "";
 }
 
 // Events can arrive before `add` returns, so either side may create the row.
 function row(id: number) {
   let found = rows.get(id);
   if (!found) {
+    const tr = document.createElement("tr");
+    const cells = Array.from({ length: 7 }, () => tr.insertCell());
     const made: Row = {
-      item: document.createElement("li"),
+      tr,
       name: document.createElement("div"),
+      extra: document.createElement("div"),
+      size: cells[1],
       bar: document.createElement("progress"),
-      status: document.createElement("div"),
-      toggle: button("Pause"),
-      remove: button("Remove"),
+      percent: document.createElement("div"),
+      statusText: cells[3],
+      speed: cells[4],
+      left: cells[5],
+      added: cells[6],
+      status: "Downloading",
+      unfinished: true,
       resumable: false,
-      stopped: false,
-      progress: "",
+      downloaded: 0,
     };
-    made.toggle.hidden = true;
-    made.toggle.addEventListener("click", () => {
-      void __TAURI__.core.invoke(made.stopped ? "resume" : "pause", { id });
-      if (made.stopped) {
-        setStopped(made, false);
-        made.status.className = "";
-        made.status.textContent = "Resuming…";
-      }
-    });
-    made.remove.addEventListener("click", () => {
-      if (confirm(`Remove ${made.name.textContent} and delete what has downloaded?`)) {
-        void __TAURI__.core.invoke("remove", { id });
-      }
-    });
-    made.status.textContent = "Starting…";
-    made.item.append(made.name, made.bar, made.status, made.toggle, made.remove);
-    list.prepend(made.item);
+    cells[0].append(made.name, made.extra);
+    made.bar.value = 0;
+    cells[2].append(made.bar, made.percent);
+    made.added.textContent = date(Date.now() / 1000);
+    tr.tabIndex = -1;
+    tr.setAttribute("aria-selected", "false");
+    table.prepend(tr);
     rows.set(id, made);
+    setStatus(made, "Downloading");
     found = made;
   }
   return found;
 }
 
-// A download that can't resume has no Pause button: pausing it would lose its progress without warning.
-function setStopped(row: Row, stopped: boolean) {
-  row.stopped = stopped;
-  row.toggle.textContent = stopped ? "Resume" : "Pause";
-  row.toggle.hidden = !stopped && !row.resumable;
-  const label = `${row.toggle.textContent} ${row.name.textContent}`;
-  row.toggle.setAttribute("aria-label", label);
-  row.remove.setAttribute("aria-label", `Remove ${row.name.textContent}`);
+function setStatus(row: Row, status: Status, detail = "") {
+  row.status = status;
+  row.statusText.textContent = detail ? `${status}: ${detail}` : status;
+  row.statusText.className = status === "Failed" ? "failed" : "";
+  if (status !== "Downloading") row.speed.textContent = row.left.textContent = "";
+  refresh();
 }
+
+// ----- Selection -----
+
+// The row Shift extends from.
+let anchor: HTMLTableRowElement | null = null;
+
+const allRows = () => Array.from(table.rows);
+const isSelected = (tr: Element) => tr.getAttribute("aria-selected") === "true";
+const selected = () => [...rows].filter(([, row]) => isSelected(row.tr));
+
+function select(wanted: (tr: HTMLTableRowElement) => boolean) {
+  for (const tr of allRows()) tr.setAttribute("aria-selected", String(wanted(tr)));
+  refresh();
+}
+
+function range(from: HTMLTableRowElement, to: HTMLTableRowElement) {
+  const order = allRows();
+  const [a, b] = [order.indexOf(from), order.indexOf(to)].sort((x, y) => x - y);
+  select((tr) => order.indexOf(tr) >= a && order.indexOf(tr) <= b);
+}
+
+/// Click and keyboard selection share one rule: Shift extends, Ctrl or Cmd toggles, otherwise just this one.
+function pick(tr: HTMLTableRowElement, event: MouseEvent | KeyboardEvent) {
+  if (event.shiftKey && anchor?.isConnected) return range(anchor, tr);
+  anchor = tr;
+  if (event.ctrlKey || event.metaKey) select((other) => (other === tr ? !isSelected(tr) : isSelected(other)));
+  else select((other) => other === tr);
+}
+
+// The text box, checksum field and buttons keep their own clicks and keys.
+const rowOf = (event: Event) => {
+  const target = event.target as Element;
+  return target.closest("input, button") ? null : target.closest<HTMLTableRowElement>("tbody tr");
+};
+
+table.addEventListener("click", (event) => {
+  const tr = rowOf(event);
+  if (!tr) return;
+  tr.focus();
+  pick(tr, event);
+});
+
+table.addEventListener("focusin", refresh);
+
+table.addEventListener("keydown", (event) => {
+  const tr = rowOf(event);
+  if (!tr) return;
+  const order = allRows();
+  const at = order.indexOf(tr);
+  const moves: Record<string, number> = { ArrowUp: at - 1, ArrowDown: at + 1, Home: 0, End: order.length - 1 };
+  if (event.key in moves) {
+    const next = order[moves[event.key]];
+    if (next) {
+      // Ctrl or Cmd with an arrow moves without selecting, so Space can pick rows that are apart.
+      anchor ??= tr;
+      next.focus();
+      if (!event.ctrlKey && !event.metaKey) pick(next, event);
+    }
+  } else if (event.key === " ") {
+    anchor = tr;
+    select((other) => (other === tr ? !isSelected(tr) : isSelected(other)));
+  } else if (event.key.toLowerCase() === "a" && (event.ctrlKey || event.metaKey)) {
+    select(() => true);
+  } else if (event.key === "Delete" || (event.key === "Backspace" && event.metaKey)) {
+    void actions.delete.run();
+  } else {
+    return;
+  }
+  event.preventDefault();
+});
+
+// ----- Actions -----
+
+const dialog = document.querySelector("dialog")!;
+
+// Not `confirm()`: the Mac webview never shows it and answers no.
+function ask(question: string, action: string) {
+  if (dialog.open) return Promise.resolve(false);
+  dialog.querySelector("p")!.textContent = question;
+  dialog.querySelector("#confirm")!.textContent = action;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise<boolean>((answer) =>
+    dialog.addEventListener("close", () => answer(dialog.returnValue === "ok"), { once: true }),
+  );
+}
+
+const names = (list: [number, Row][]) =>
+  list.length === 1 ? list[0][1].name.textContent : `${list.length} downloads`;
+
+const canResume = ([, row]: [number, Row]) => row.unfinished && row.status !== "Downloading";
+const canStop = ([, row]: [number, Row]) => row.status === "Downloading";
+
+async function stop(chosen: () => [number, Row][]) {
+  const losing = chosen().filter(([, row]) => canStop([0, row]) && !row.resumable && row.downloaded > 0);
+  if (losing.length) {
+    const question = `The server can't resume ${names(losing)}, so stopping loses what has downloaded.`;
+    if (!(await ask(question, "Stop"))) return;
+  }
+  // Chosen again: a download may have ended while the question was up.
+  for (const [id] of chosen().filter(canStop)) void __TAURI__.core.invoke("pause", { id });
+}
+
+function resume() {
+  for (const [id, row] of selected().filter(canResume)) {
+    void __TAURI__.core.invoke("resume", { id });
+    if (!row.resumable) row.downloaded = 0;
+    setStatus(row, "Downloading");
+  }
+}
+
+function drop(id: number) {
+  const row = rows.get(id);
+  if (!row) return;
+  // Keyboard users stay in the table, on the neighbouring row.
+  const next = row.tr.nextElementSibling ?? row.tr.previousElementSibling;
+  const focused = row.tr.contains(document.activeElement);
+  row.tr.remove();
+  rows.delete(id);
+  if (focused) (next as HTMLElement | null)?.focus();
+  refresh();
+}
+
+async function remove() {
+  const chosen = selected();
+  const partial = chosen.filter(([, row]) => row.unfinished);
+  if (partial.length && !(await ask(`Delete ${names(partial)} and what has downloaded?`, "Delete"))) return;
+  for (const [id, row] of chosen) {
+    // Finished files are kept: this only takes them off the list.
+    if (row.unfinished) void __TAURI__.core.invoke("remove", { id });
+    else {
+      announce(`${row.name.textContent}: removed from the list`);
+      drop(id);
+    }
+  }
+}
+
+// One entry for each button and menu item. Later tickets add theirs here.
+const actions = {
+  resume: { label: "Resume", can: () => selected().some(canResume), run: resume },
+  stop: { label: "Stop", can: () => selected().some(canStop), run: () => stop(selected) },
+  "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows]) },
+  delete: { label: "Delete", can: () => selected().length > 0, run: remove },
+};
+
+const toolbar = document.querySelector<HTMLElement>('[role="toolbar"]')!;
+const buttons = Array.from(toolbar.querySelectorAll("button"));
+for (const button of buttons) {
+  const action = actions[button.id as keyof typeof actions];
+  // aria-disabled, not disabled: a button that loses its use mustn't also lose keyboard focus.
+  button.addEventListener("click", () => {
+    if (action.can()) void action.run();
+  });
+}
+
+toolbar.addEventListener("keydown", (event) => {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+  if (!step) return;
+  buttons[(buttons.indexOf(event.target as HTMLButtonElement) + step + buttons.length) % buttons.length]?.focus();
+  event.preventDefault();
+});
+
+/// Brings the buttons, and the one row Tab lands on, up to date.
+function refresh() {
+  for (const button of buttons ?? []) {
+    button.setAttribute("aria-disabled", String(!actions[button.id as keyof typeof actions].can()));
+  }
+  const order = allRows();
+  const stop = order.find((tr) => tr === document.activeElement) ?? order.find((tr) => tr.tabIndex === 0) ?? order[0];
+  for (const tr of order) tr.tabIndex = tr === stop ? 0 : -1;
+}
+
+// The system's own menu, so it works with the keyboard and screen readers as other menus do.
+let menu: Promise<NativeMenu> | undefined;
+table.addEventListener("contextmenu", async (event) => {
+  const tr = rowOf(event);
+  if (!tr) return;
+  event.preventDefault();
+  tr.focus();
+  if (!isSelected(tr)) {
+    anchor = tr;
+    select((other) => other === tr);
+  }
+  menu ??= __TAURI__.menu.Menu.new({
+    items: Object.values(actions).map((action) => ({ text: action.label, action: () => void action.run() })),
+  });
+  const shown = await menu;
+  const items = await shown.items();
+  await Promise.all(Object.values(actions).map((action, i) => items[i].setEnabled(action.can())));
+  await shown.popup();
+});
 
 function size(bytes: number) {
   const units = ["bytes", "KB", "MB", "GB", "TB"];
@@ -133,7 +341,7 @@ function checksumForm(file: string, path: string) {
       result.textContent = String(refused);
     }
     pasted.readOnly = false;
-    announce.textContent = `${file}: ${result.textContent}`;
+    announce(`${file}: ${result.textContent}`);
   });
   return wrapper;
 }
@@ -147,57 +355,59 @@ function timeLeft(seconds: number) {
 await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   if (payload.type === "removed") {
     const gone = rows.get(payload.id);
-    if (gone) announce.textContent = `${gone.name.textContent}: removed`;
-    gone?.item.remove();
-    rows.delete(payload.id);
+    if (gone) announce(`${gone.name.textContent}: removed`);
+    drop(payload.id);
     return;
   }
   const current = row(payload.id);
-  const { name, bar, status } = current;
+  const { name, bar } = current;
   if (payload.type === "started") {
     name.textContent = payload.name;
     bar.setAttribute("aria-label", payload.name);
+    current.added.textContent = date(payload.added);
     current.resumable = payload.resumable;
-    setStopped(current, false);
+    current.size.textContent = payload.total === null ? "" : size(payload.total);
+    setStatus(current, "Downloading");
   } else if (payload.type === "progress") {
     const { downloaded, total, speed } = payload;
+    current.downloaded = downloaded;
     if (total) {
       bar.max = total;
       bar.value = downloaded;
-      current.progress = `${Math.floor((downloaded / total) * 100)}% — ${size(downloaded)} of ${size(total)}`;
-      status.textContent = current.progress;
-      if (downloaded < total) {
-        status.textContent += speed ? ` — ${size(speed)}/s — ${timeLeft((total - downloaded) / speed)} left` : " — stalled";
-      }
+      current.percent.textContent = `${Math.floor((downloaded / total) * 100)}%`;
+      current.size.textContent = downloaded < total ? `${size(downloaded)} of ${size(total)}` : size(total);
     } else {
-      current.progress = `${size(downloaded)} downloaded`;
-      status.textContent = `${current.progress} — ${size(speed)}/s`;
+      // No value: the bar shows that the end is unknown.
+      bar.removeAttribute("value");
+      current.size.textContent = size(downloaded);
     }
+    // A report can trail a Stop.
+    if (current.status !== "Downloading") return;
+    const unfinished = !total || downloaded < total;
+    current.speed.textContent = !unfinished ? "" : speed ? `${size(speed)}/s` : "Stalled";
+    current.left.textContent = unfinished && total && speed ? timeLeft((total - downloaded) / speed) : "";
   } else if (payload.type === "paused") {
-    setStopped(current, true);
-    status.textContent = current.progress ? `Paused — ${current.progress}` : "Paused";
-    announce.textContent = `${name.textContent}: paused`;
+    setStatus(current, "Stopped");
+    announce(`${name.textContent}: stopped`);
   } else if (payload.type === "finished") {
+    current.unfinished = false;
     bar.max = bar.value = 1;
-    current.toggle.remove();
-    current.remove.remove();
-    status.textContent = `Saved to ${payload.path}`;
+    current.percent.textContent = "100%";
+    // A file of unknown size never said how big it was.
+    current.size.textContent = size(current.downloaded);
+    setStatus(current, "Finished");
+    const saved = document.createElement("div");
+    saved.textContent = `Saved to ${payload.path}`;
     if (!payload.marked) {
-      status.textContent += ". Windows won't warn before opening it: it couldn't be marked as from the internet.";
+      saved.textContent += ". Windows won't warn before opening it: it couldn't be marked as from the internet.";
     }
-    announce.textContent = status.textContent;
-    status.after(checksumForm(name.textContent ?? "", payload.path));
+    announce(`${name.textContent}: finished. ${saved.textContent}`);
+    current.extra.replaceChildren(saved, checksumForm(name.textContent ?? "", payload.path));
   } else {
-    if (payload.resumable) {
-      setStopped(current, true);
-    } else {
-      bar.remove();
-      current.toggle.remove();
-      current.remove.remove();
-    }
-    status.className = "failed";
-    status.textContent = `Failed: ${payload.message}`;
-    announce.textContent = `${name.textContent}: ${status.textContent}`;
+    current.unfinished = payload.resumable;
+    if (!payload.resumable) bar.value = 0;
+    setStatus(current, "Failed", payload.message);
+    announce(`${name.textContent}: failed: ${payload.message}`);
   }
 });
 
