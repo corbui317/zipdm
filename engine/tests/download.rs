@@ -821,6 +821,19 @@ async fn a_second_engine_cant_use_the_same_downloads() {
     assert_eq!(error.as_deref(), Some("zipdm is already running."));
 }
 
+#[tokio::test]
+async fn an_engine_waits_for_one_that_is_still_closing() {
+    let folder = Folder::new("handover");
+    let first = folder.engine();
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(first);
+    });
+
+    assert!(Engine::new(folder.state()).is_ok());
+    closing.join().unwrap();
+}
+
 /// Not a test on its own: the engine process that the crash test below starts and kills.
 #[tokio::test]
 #[ignore]
@@ -1008,7 +1021,7 @@ async fn reopening_offline_keeps_a_download_that_cant_resume() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn a_finished_file_is_marked_as_from_the_internet() {
     // Large enough to arrive in several streams, so the mark is checked on a file put together that way.
@@ -1025,12 +1038,40 @@ async fn a_finished_file_is_marked_as_from_the_internet() {
         Some(Event::Finished { marked: true, .. })
     ));
 
-    let mut mark = finished_path(&events).as_os_str().to_owned();
-    mark.push(":Zone.Identifier");
-    assert_eq!(
-        std::fs::read_to_string(mark).unwrap(),
-        "[ZoneTransfer]\r\nZoneId=3\r\n"
-    );
+    #[cfg(windows)]
+    {
+        let mut mark = finished_path(&events).as_os_str().to_owned();
+        mark.push(":Zone.Identifier");
+        assert_eq!(
+            std::fs::read_to_string(mark).unwrap(),
+            "[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mark = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(finished_path(&events))
+            .output()
+            .unwrap();
+        let mark = String::from_utf8(mark.stdout).unwrap();
+        assert!(
+            mark.starts_with("0081;") && mark.contains(";zipdm;"),
+            "quarantine mark: {mark:?}"
+        );
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[tokio::test]
+async fn no_mark_is_claimed_where_none_can_be_added() {
+    let server = Server::start(vec![("/a.bin", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("unmarked");
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::Finished { marked: false, .. })
+    ));
 }
 
 #[tokio::test]

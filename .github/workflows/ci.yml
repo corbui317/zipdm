@@ -36,3 +36,30 @@ jobs:
         with:
           name: zipdm-installer
           path: target/release/bundle/nsis/*-setup.exe
+  macos:
+    # Apple Silicon.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: npm ci
+      - run: npm run tauri build
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Check the signature and disk image, and that the app stays open
+        run: |
+          app=target/release/bundle/macos/zipdm.app
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc'
+          hdiutil verify target/release/bundle/dmg/*.dmg
+          "$app/Contents/MacOS/zipdm" &
+          sleep 10
+          kill $!
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zipdm-dmg
+          path: target/release/bundle/dmg/*.dmg
