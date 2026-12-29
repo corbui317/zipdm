@@ -1,7 +1,7 @@
 // A thin layer over the engine: send the link, show what comes back, pass on what the user picks.
 
 type Download = { id: number } & (
-  | { type: "started"; name: string; total: number | null; resumable: boolean; added: number; link: string; folder: string }
+  | { type: "started"; name: string; total: number | null; resumable: boolean | null; added: number; link: string; folder: string; error: string | null }
   | { type: "progress"; downloaded: number; total: number | null; speed: number; streams: Stream[] }
   | { type: "finished"; path: string; marked: boolean }
   | { type: "paused" }
@@ -63,10 +63,10 @@ type Row = {
   // Null until the server has answered.
   resumable: boolean | null;
   downloaded: number;
-  // What only the details panel shows.
+  // For the details panel.
+  total: number | null;
   link: string;
   location: string;
-  date: string;
   lastError: string;
   streams: Stream[];
   checksum?: HTMLElement;
@@ -98,9 +98,9 @@ function row(id: number) {
       unfinished: true,
       resumable: null,
       downloaded: 0,
+      total: null,
       link: "",
       location: "",
-      date: date(Date.now() / 1000),
       lastError: "",
       streams: [],
     };
@@ -108,7 +108,7 @@ function row(id: number) {
     cells[0].append(made.name, made.extra);
     made.bar.value = 0;
     cells[2].append(made.bar, made.percent);
-    made.added.textContent = made.date;
+    made.added.textContent = date(Date.now() / 1000);
     tr.tabIndex = -1;
     tr.setAttribute("aria-selected", "false");
     table.prepend(tr);
@@ -172,7 +172,8 @@ table.addEventListener("focusin", refresh);
 
 table.addEventListener("dblclick", (event) => {
   const tr = rowOf(event);
-  if (tr) openDetails(tr);
+  // A double-click on a path or an error message selects a word to copy.
+  if (tr && !(event.target as Element).closest(".extra, td:nth-child(4)")) openDetails(tr);
 });
 
 table.addEventListener("keydown", (event) => {
@@ -284,7 +285,10 @@ function showDetails() {
   if (!row) return;
   write(panel.querySelector("h2")!, row.name.textContent ?? "");
   const resumable = row.resumable === null ? "Not known yet" : row.resumable ? "Yes" : "No";
-  const values = [row.link, row.location, row.size.textContent, row.date, resumable, row.lastError || "None"];
+  // The list blanks its size when progress is lost, and without a total shows only what has arrived.
+  let bytes = row.size.textContent || (row.total === null ? "" : size(row.total));
+  if (bytes && row.total === null && row.unfinished) bytes += " so far, total not known";
+  const values = [row.link, row.location, bytes, row.added.textContent, resumable, row.lastError || "None"];
   values.forEach((value, i) => write(facts[i], value || "Not known yet"));
   panel.querySelector("h3")!.hidden = !row.streams.length;
   while (streamList.childElementCount > row.streams.length) streamList.lastElementChild!.remove();
@@ -315,8 +319,9 @@ function drop(id: number) {
   if (!row) return;
   // Keyboard users stay in the table, on the neighbouring row.
   const next = row.tr.nextElementSibling ?? row.tr.previousElementSibling;
-  const focused = row.tr.contains(document.activeElement);
+  // First, so focus is back on the row before it is checked.
   if (id === shown) panel.close();
+  const focused = row.tr.contains(document.activeElement);
   row.tr.remove();
   rows.delete(id);
   if (focused) (next as HTMLElement | null)?.focus();
@@ -344,7 +349,7 @@ const actions = {
   "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows]) },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
-  details: { label: "Details", can: () => selected().length === 1, run: () => openDetails(selected()[0][1].tr) },
+  details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
 };
 
 const toolbar = document.querySelector<HTMLElement>('[role="toolbar"]')!;
@@ -465,9 +470,13 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   if (payload.type === "started") {
     name.textContent = payload.name;
     bar.setAttribute("aria-label", payload.name);
-    current.date = current.added.textContent = date(payload.added);
+    current.added.textContent = date(payload.added);
     current.link = payload.link;
     current.location = payload.folder;
+    current.total = payload.total;
+    current.lastError = payload.error ?? current.lastError;
+    // A progress event follows if there is anything to show.
+    current.streams = [];
     current.resumable = payload.resumable;
     current.size.textContent = payload.total === null ? "" : size(payload.total);
     setStatus(current, "Downloading");
@@ -475,6 +484,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     const { downloaded, total, speed } = payload;
     current.downloaded = downloaded;
     current.streams = payload.streams;
+    current.total = total;
     if (total) {
       bar.max = total;
       bar.value = downloaded;
@@ -533,10 +543,13 @@ form.addEventListener("submit", async (event) => {
   if (!link) return;
   error.textContent = "";
   try {
-    const made = row(await __TAURI__.core.invoke<number>("add", { link, streams: streams.valueAsNumber }));
+    const args = { link, streams: streams.valueAsNumber };
+    const [id, folder] = await __TAURI__.core.invoke<[number, string]>("add", args);
+    const made = row(id);
     made.name.textContent ||= link;
     // One that fails before the server answers is never "started".
     made.link ||= link;
+    made.location ||= folder;
     input.value = "";
   } catch (refused) {
     error.textContent = String(refused);

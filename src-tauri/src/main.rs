@@ -9,13 +9,18 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use zipdm_engine::Engine;
 
 #[tauri::command]
-async fn add(link: String, streams: usize, app: AppHandle, engine: State<'_, Engine>) -> Result<u64, String> {
+async fn add(
+    link: String,
+    streams: usize,
+    app: AppHandle,
+    engine: State<'_, Engine>,
+) -> Result<(u64, PathBuf), String> {
     let folder = app
         .path()
         .download_dir()
         .map_err(|e| format!("Couldn't find the Downloads folder: {e}."))?;
     engine.set_streams(streams);
-    engine.add(&link, folder)
+    Ok((engine.add(&link, folder.clone())?, folder))
 }
 
 /// The interface calls this once it is listening, so it hears about every saved download.

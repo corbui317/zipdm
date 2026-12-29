@@ -132,10 +132,11 @@ async fn progress_reaches_the_full_size() {
             id: 1,
             name: "a.bin".into(),
             total: Some(50_000),
-            resumable: false,
+            resumable: Some(false),
             added: date_added(&events),
             link: server.url("/a.bin"),
             folder: folder.0.clone(),
+            error: None,
         }
     );
     let last = events.iter().rev().find(|e| matches!(e, Event::Progress { .. }));
@@ -161,7 +162,10 @@ async fn progress_is_given_for_each_stream_and_a_stream_of_unknown_size_has_no_e
     let folder = Folder::new("streams");
 
     for (link, expected) in [
-        ("/a.bin", vec![(25_001, Some(25_001)); 3]),
+        (
+            "/a.bin",
+            [vec![(25_001, Some(25_001)); 3], vec![(25_000, Some(25_000))]].concat(),
+        ),
         ("/b.bin", vec![(5_000, None)]),
     ] {
         let (engine, mut events) = folder.engine();
@@ -176,8 +180,7 @@ async fn progress_is_given_for_each_stream_and_a_stream_of_unknown_size_has_no_e
                 other => panic!("expected Finished, got {other:?}"),
             }
         }
-        // 100_003 bytes in four: three of 25_001 and one of 25_000.
-        assert_eq!(last[..expected.len()], expected[..], "{link}");
+        assert_eq!(last, expected, "{link}");
     }
 }
 
@@ -568,6 +571,21 @@ async fn a_stream_that_drops_keeps_the_download_until_it_is_removed() {
         }
     }
     assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+
+    // The reason is still there after a restart.
+    quit(engine, events).await;
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    match next(&mut events).await {
+        Event::Started { error, .. } => {
+            assert_eq!(
+                error.as_deref(),
+                Some("The connection was lost before the file was complete.")
+            );
+        }
+        other => panic!("expected Started, got {other:?}"),
+    }
+    until(&mut events, paused).await;
 
     engine.remove(1);
     assert_eq!(next(&mut events).await, Event::Removed { id: 1 });
@@ -1057,7 +1075,13 @@ async fn a_server_with_no_tag_or_date_cant_be_resumed() {
     let events = download(&server.url("/a.bin"), &folder.0).await;
 
     assert!(
-        matches!(events[0], Event::Started { resumable: false, .. }),
+        matches!(
+            events[0],
+            Event::Started {
+                resumable: Some(false),
+                ..
+            }
+        ),
         "{events:?}"
     );
 }

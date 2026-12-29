@@ -17,7 +17,7 @@ tbody tr { -webkit-user-select: none; user-select: none; cursor: default; }
 .extra, td:nth-child(4) { -webkit-user-select: text; user-select: text; }
 tbody tr[aria-selected="true"] { background: #3b82f640; }
 td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 8em; width: 100%; }
-#panel { box-sizing: border-box; width: 32em; }
+#panel { box-sizing: border-box; width: 32em; max-width: calc(100% - 2em); }
 #panel h2, #panel dd { overflow-wrap: anywhere; }
 #panel h2 { margin-top: 0; font-size: 1.2em; }
 #panel h3 { font-size: 1em; }

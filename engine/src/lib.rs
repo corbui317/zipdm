@@ -30,13 +30,16 @@ pub enum Event {
         id: u64,
         name: String,
         total: Option<u64>,
-        /// False when a pause or a restart means downloading from the beginning.
-        resumable: bool,
+        /// False when a pause or a restart means downloading from the beginning. None until the server
+        /// has answered.
+        resumable: Option<bool>,
         /// Seconds since 1970; 0 when unknown.
         added: u64,
         link: String,
         /// Where the file is being saved.
         folder: PathBuf,
+        /// Why it last failed, kept across restarts.
+        error: Option<String>,
     },
     Progress {
         id: u64,
@@ -154,6 +157,7 @@ impl Engine {
             paused: false,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
+            error: None,
             name: None,
             temporary: None,
             total: None,
@@ -383,6 +387,7 @@ impl Download {
                         let mut record = self.record.lock().unwrap();
                         let kept = keep || (record.resumable && record.name.is_some());
                         record.paused = kept;
+                        record.error = Some(message.clone());
                         kept
                     };
                     if resumable {
@@ -707,7 +712,8 @@ impl Download {
         let downloaded = record.downloaded();
         self.emit(Event::Started {
             id: self.id,
-            resumable: record.resumable,
+            resumable: record.name.is_some().then_some(record.resumable),
+            error: record.error,
             added: record.added,
             total: record.total,
             name: record.name.unwrap_or_else(|| record.link.clone()),

@@ -21,6 +21,8 @@ pub struct Record {
     /// Stopped because the server has a different file now.
     #[serde(default)]
     pub changed: bool,
+    #[serde(default)]
+    pub error: Option<String>,
     /// `None` until the server has first answered; the fields below mean nothing until then.
     pub name: Option<String>,
     pub temporary: Option<PathBuf>,
