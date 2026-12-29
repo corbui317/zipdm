@@ -879,7 +879,8 @@ async fn pause_stops_traffic_and_resume_fetches_only_what_is_missing() {
 #[tokio::test]
 async fn a_download_carries_on_after_quitting_and_reopening() {
     let body = content(400_000);
-    let reply = Reply::ok(body.clone()).parts(Parts::Honest).slowly();
+    // At 100 KB a second the whole file arrived before the quit on a busy Windows runner.
+    let reply = Reply::ok(body.clone()).parts(Parts::Honest).very_slowly();
     let server = Server::start(vec![("/a.bin", reply)]).await;
     let folder = Folder::new("reopen");
     let (engine, mut events) = folder.engine();
@@ -1613,7 +1614,13 @@ async fn queued(events: &mut UnboundedReceiver<Event>, id: u64, held: bool) {
 
 fn slow_files() -> Vec<(&'static str, Reply)> {
     ["/a", "/b", "/c", "/d", "/e"]
-        .map(|path| (path, Reply::ok(content(150_000)).parts(Parts::Honest).slowly()))
+        // Slow enough that a stall on a busy runner doesn't let one finish early.
+        .map(|path| {
+            (
+                path,
+                Reply::ok(content(150_000)).parts(Parts::Honest).very_slowly(),
+            )
+        })
         .to_vec()
 }
 
@@ -1733,7 +1740,11 @@ async fn resuming_by_hand_starts_at_once_and_carries_on_after_a_restart() {
 #[tokio::test]
 async fn a_download_waiting_to_retry_lets_the_next_one_start() {
     let cut = Reply::ok(content(400_000)).parts(Parts::Honest).slowly();
-    let other = Reply::ok(content(150_000)).parts(Parts::Honest).slowly();
+    // Held, so it still has the only place when the first one's wait ends.
+    let release = Arc::new(Notify::new());
+    let other = Reply::ok(content(150_000))
+        .parts(Parts::Honest)
+        .hold_halfway(release.clone());
     let server = Server::start(vec![("/a", cut.clone())]).await;
     let second = Server::start(vec![("/b", other)]).await;
     let folder = Folder::new("queue-retry");
@@ -1759,6 +1770,7 @@ async fn a_download_waiting_to_retry_lets_the_next_one_start() {
     server.come_back();
     // Its wait ends while the other still has the only place.
     queued(&mut events, first, false).await;
+    release.notify_one();
     finish_of(&mut events, next_up).await;
     finish_of(&mut events, first).await;
 }
