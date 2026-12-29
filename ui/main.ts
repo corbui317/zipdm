@@ -447,6 +447,39 @@ function clearFinished() {
   for (const [id] of [...rows].filter(isFinished)) void __TAURI__.core.invoke("remove", { id });
 }
 
+const speed = document.querySelector<HTMLDialogElement>("#speed")!;
+const speedOn = document.querySelector<HTMLInputElement>("#speed-on")!;
+const speedKb = document.querySelector<HTMLInputElement>("#speed-kb")!;
+// As the engine last had it.
+let limitOn = false;
+let limitKb = 0;
+
+// The button says what the limit is, so it can be seen without opening the dialog.
+function showSpeedLimit() {
+  document.querySelector("#speed-limit span")!.textContent = limitOn ? `Speed limit: ${limitKb} KB/s` : "Speed limit";
+}
+
+function openSpeedLimit() {
+  if (speed.open) return;
+  speedOn.checked = limitOn;
+  speedKb.valueAsNumber = limitKb;
+  speed.returnValue = "";
+  speed.showModal();
+}
+
+speed.addEventListener("close", async () => {
+  if (speed.returnValue !== "ok") return;
+  error.textContent = "";
+  // On or off even if it couldn't be saved.
+  [limitOn, limitKb] = [speedOn.checked, speedKb.valueAsNumber];
+  showSpeedLimit();
+  try {
+    await __TAURI__.core.invoke("set_speed_limit", { on: limitOn, kb: limitKb });
+  } catch (refused) {
+    error.textContent = String(refused);
+  }
+});
+
 // One entry for each button and menu item.
 const actions = {
   open: { label: "Open", can: canOpen, run: () => open("open_file") },
@@ -456,6 +489,7 @@ const actions = {
   "stop-all": { label: "Stop all", can: () => [...rows].some(queueStopped ? isRunning : canStop), run: stopQueue },
   "start-queue": { label: "Start queue", can: () => queueStopped, run: () => setQueue(false) },
   "stop-queue": { label: "Stop queue", can: () => !queueStopped, run: stopQueue },
+  "speed-limit": { label: "Speed limit", can: () => true, run: openSpeedLimit },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
   details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
@@ -688,6 +722,8 @@ notify.addEventListener("change", async () => {
 });
 
 [queueStopped, limit.valueAsNumber] = await __TAURI__.core.invoke<[boolean, number]>("queue", {});
+[limitOn, limitKb] = await __TAURI__.core.invoke<[boolean, number]>("speed_limit", {});
+showSpeedLimit();
 refresh();
 await __TAURI__.core.invoke("restore", {});
 

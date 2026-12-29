@@ -1946,3 +1946,49 @@ async fn a_finished_download_can_be_found_by_its_id() {
     assert_eq!(engine.finished_path(id), Some(folder.0.join("file.bin")));
     assert_eq!(engine.finished_path(id + 1), None);
 }
+
+#[tokio::test]
+async fn the_speed_limit_is_shared_by_all_downloads_and_streams() {
+    let data = content(100_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(data.clone()).parts(Parts::Honest))]).await;
+    let folder = Folder::new("limit-shared");
+    let (engine, mut events) = folder.engine();
+    engine.set_speed_limit(true, 100).unwrap();
+    let began = std::time::Instant::now();
+    for _ in 0..2 {
+        engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    }
+    for _ in 0..2 {
+        until(&mut events, finished).await;
+    }
+    // 200,000 bytes at 100 KB a second is 1.95 s. The upper bound leaves room for a slow runner.
+    let took = began.elapsed();
+    assert!(took > Duration::from_millis(1700), "too fast: {took:?}");
+    assert!(took < Duration::from_secs(6), "too slow: {took:?}");
+    assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), data);
+}
+
+#[tokio::test]
+async fn the_speed_limit_can_be_turned_off_while_a_download_runs() {
+    let data = content(100_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(data.clone()).parts(Parts::Honest))]).await;
+    let folder = Folder::new("limit-off");
+    let (engine, mut events) = folder.engine();
+    // At this rate it would take 100 seconds, and `next` gives up after 10.
+    engine.set_speed_limit(true, 1).unwrap();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 0).await;
+    engine.set_speed_limit(false, 1).unwrap();
+    until(&mut events, finished).await;
+    assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), data);
+}
+
+#[tokio::test]
+async fn the_speed_limit_survives_a_restart() {
+    let folder = Folder::new("limit-kept");
+    let (engine, events) = folder.engine();
+    assert_eq!(engine.speed_limit(), (false, 1024));
+    engine.set_speed_limit(true, 300).unwrap();
+    quit(engine, events).await;
+    assert_eq!(folder.engine().0.speed_limit(), (true, 300));
+}
