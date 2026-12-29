@@ -86,6 +86,9 @@ fn show(app: &AppHandle) {
     // A Mac gets its Dock icon back along with the window.
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    // Undoes Cmd+H, after which showing the window alone does nothing.
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -141,7 +144,7 @@ fn main() {
             install_update
         ])
         .setup(|app| {
-            // Fails when zipdm is already running, which ends this second copy.
+            // Fails if another zipdm still holds the downloads, in case one slipped past the single-instance check.
             let (engine, mut events) = Engine::new(app.path().app_data_dir()?.join("downloads"))?;
             app.manage(engine);
             tray(app)?;
@@ -167,7 +170,8 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("zipdm couldn't start")
         .run(|app, event| match event {
-            // Every way of quitting ends here: the tray menu, Cmd+Q, the Dock and restarting to update.
+            // Quitting from the tray, Cmd+Q, the Dock and a Mac's update restart end here. The Windows
+            // updater exits without it, which is fine: it only runs while nothing is downloading.
             RunEvent::Exit => {
                 if let Some(engine) = app.try_state::<Engine>() {
                     tauri::async_runtime::block_on(engine.close());
