@@ -1,15 +1,18 @@
 // A thin layer over the engine: send the link, show what comes back, pass on what the user picks.
 
 type Download = { id: number } & (
-  | { type: "started"; name: string; total: number | null; resumable: boolean; added: number }
-  | { type: "progress"; downloaded: number; total: number | null; speed: number }
+  | { type: "started"; name: string; total: number | null; resumable: boolean | null; added: number; link: string; folder: string; error: string | null }
+  | { type: "progress"; downloaded: number; total: number | null; speed: number; streams: Stream[] }
   | { type: "finished"; path: string; marked: boolean; earlier: boolean }
   | { type: "paused" }
-  | { type: "retrying" }
+  | { type: "retrying"; message: string }
   | { type: "removed" }
   | { type: "changed" }
   | { type: "failed"; message: string; resumable: boolean }
 );
+
+// The bytes a stream has, and how many it is to fetch, if that is known.
+type Stream = [done: number, length: number | null];
 
 declare const __TAURI__: {
   core: { invoke<T>(command: string, args: object): Promise<T> };
@@ -46,7 +49,7 @@ type Status = "Downloading" | "Retrying" | "Stopped" | "Needs attention" | "Fini
 type Row = {
   tr: HTMLTableRowElement;
   name: HTMLElement;
-  // Under the name: where a finished file went, and its checksum.
+  // Under the name: where a finished file went.
   extra: HTMLElement;
   size: HTMLElement;
   bar: HTMLProgressElement;
@@ -58,8 +61,16 @@ type Row = {
   status: Status;
   // Not finished yet, so it can be resumed or has a partial file to delete.
   unfinished: boolean;
-  resumable: boolean;
+  // Null until the server has answered.
+  resumable: boolean | null;
   downloaded: number;
+  // For the details panel.
+  total: number | null;
+  link: string;
+  location: string;
+  lastError: string;
+  streams: Stream[];
+  checksum?: HTMLElement;
 };
 const rows = new Map<number, Row>();
 
@@ -86,8 +97,13 @@ function row(id: number) {
       added: cells[6],
       status: "Downloading",
       unfinished: true,
-      resumable: false,
+      resumable: null,
       downloaded: 0,
+      total: null,
+      link: "",
+      location: "",
+      lastError: "",
+      streams: [],
     };
     made.extra.className = "extra";
     cells[0].append(made.name, made.extra);
@@ -121,6 +137,7 @@ function setStatus(row: Row, status: Status, detail = "") {
 // Forgets what a download that can't resume had, so the row doesn't claim it is kept.
 function lose(row: Row) {
   row.downloaded = 0;
+  row.streams = [];
   row.bar.value = 0;
   row.percent.textContent = row.size.textContent = "";
 }
@@ -156,6 +173,12 @@ table.addEventListener("click", (event) => {
 
 table.addEventListener("focusin", refresh);
 
+table.addEventListener("dblclick", (event) => {
+  const tr = rowOf(event);
+  // A double-click on a path or an error message selects a word to copy.
+  if (tr && !(event.target as Element).closest(".extra, td:nth-child(4)")) openDetails(tr);
+});
+
 table.addEventListener("keydown", (event) => {
   const tr = rowOf(event);
   if (!tr) return;
@@ -170,6 +193,8 @@ table.addEventListener("keydown", (event) => {
       next.focus();
       if (!event.ctrlKey && !event.metaKey) pick(next, event.shiftKey, false);
     }
+  } else if (event.key === "Enter") {
+    openDetails(tr);
   } else if (event.key === " ") {
     pick(tr, false, true);
   } else if (event.key.toLowerCase() === "a" && (event.ctrlKey || event.metaKey)) {
@@ -183,7 +208,7 @@ table.addEventListener("keydown", (event) => {
   event.preventDefault();
 });
 
-const dialog = document.querySelector("dialog")!;
+const dialog = document.querySelector<HTMLDialogElement>("#ask")!;
 
 const trashOption = dialog.querySelector("label")!;
 const trashBox = trashOption.querySelector("input")!;
@@ -244,11 +269,68 @@ function startOver() {
   }
 }
 
+const panel = document.querySelector<HTMLDialogElement>("#panel")!;
+const facts = Array.from(panel.querySelectorAll("dd"));
+const streamList = panel.querySelector("ol")!;
+// The download the panel is showing.
+let shown: number | undefined;
+
+function openDetails(tr: HTMLTableRowElement) {
+  const found = [...rows].find(([, row]) => row.tr === tr);
+  if (!found || panel.open || dialog.open) return;
+  pick(tr, false, false);
+  shown = found[0];
+  panel.querySelector("#checksum")!.replaceChildren(found[1].checksum ?? "");
+  showDetails();
+  panel.showModal();
+}
+
+// Only what changed is written, so text being selected to copy stays selected.
+function write(element: Element, text: string) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function showDetails() {
+  const row = rows.get(shown!);
+  if (!row) return;
+  write(panel.querySelector("h2")!, row.name.textContent ?? "");
+  const resumable = row.resumable === null ? "Not known yet" : row.resumable ? "Yes" : "No";
+  // The list blanks its size when progress is lost, and without a total shows only what has arrived.
+  let bytes = row.size.textContent || (row.total === null ? "" : size(row.total));
+  if (bytes && row.total === null && row.unfinished) bytes += " so far, total not known";
+  const values = [row.link, row.location, bytes, row.added.textContent, resumable, row.lastError || "None"];
+  values.forEach((value, i) => write(facts[i], value || "Not known yet"));
+  panel.querySelector("h3")!.hidden = !row.streams.length;
+  while (streamList.childElementCount > row.streams.length) streamList.lastElementChild!.remove();
+  row.streams.forEach(([done, length], i) => {
+    let item = streamList.children[i];
+    if (!item) {
+      item = streamList.appendChild(document.createElement("li"));
+      const bar = document.createElement("progress");
+      bar.setAttribute("aria-label", `Stream ${i + 1}`);
+      item.append(bar, " ", document.createElement("span"));
+    }
+    const bar = item.querySelector("progress")!;
+    // A finished file of unknown size has all of it.
+    const whole = length ?? (row.unfinished ? null : done);
+    if (whole === null) bar.removeAttribute("value");
+    else {
+      bar.max = whole || 1;
+      bar.value = done;
+    }
+    write(item.querySelector("span")!, whole === null ? size(done) : `${size(done)} of ${size(whole)}`);
+  });
+}
+
+panel.addEventListener("close", () => (shown = undefined));
+
 function drop(id: number) {
   const row = rows.get(id);
   if (!row) return;
   // Keyboard users stay in the table, on the neighbouring row.
   const next = row.tr.nextElementSibling ?? row.tr.previousElementSibling;
+  // First, so focus is back on the row before it is checked.
+  if (id === shown) panel.close();
   const focused = row.tr.contains(document.activeElement);
   row.tr.remove();
   rows.delete(id);
@@ -309,6 +391,7 @@ const actions = {
   "stop-all": { label: "Stop all", can: () => [...rows].some(canStop), run: () => stop(() => [...rows]) },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
+  details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
   "clear-finished": { label: "Clear finished", can: () => [...rows].some(isFinished), run: clearFinished },
 };
 
@@ -377,6 +460,7 @@ function checksumForm(file: string, path: string) {
   const pasted = document.createElement("input");
   const button = document.createElement("button");
   const result = document.createElement("div");
+  result.setAttribute("role", "status");
   pasted.placeholder = "Paste a checksum to verify";
   pasted.setAttribute("aria-label", `Checksum for ${file}`);
   pasted.autocomplete = "off";
@@ -405,7 +489,8 @@ function checksumForm(file: string, path: string) {
       result.textContent = String(refused);
     }
     pasted.readOnly = false;
-    announce(`${file}: ${result.textContent}`);
+    // With the panel open the result is read from there; the page behind it is silent.
+    if (!wrapper.closest("dialog[open]")) announce(`${file}: ${result.textContent}`);
   });
   return wrapper;
 }
@@ -429,12 +514,20 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     name.textContent = payload.name;
     bar.setAttribute("aria-label", payload.name);
     current.added.textContent = date(payload.added);
+    current.link = payload.link;
+    current.location = payload.folder;
+    current.total = payload.total;
+    current.lastError = payload.error ?? current.lastError;
+    // A progress event follows if there is anything to show.
+    current.streams = [];
     current.resumable = payload.resumable;
     current.size.textContent = payload.total === null ? "" : size(payload.total);
     setStatus(current, "Downloading");
   } else if (payload.type === "progress") {
     const { downloaded, total, speed } = payload;
     current.downloaded = downloaded;
+    current.streams = payload.streams;
+    current.total = total;
     // Data is arriving again.
     if (current.status === "Retrying") setStatus(current, "Downloading");
     if (total) {
@@ -459,13 +552,16 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     if (!current.resumable) lose(current);
     // Sent again after every try; said once.
     if (current.status !== "Retrying") announce(`${name.textContent}: retrying`);
+    current.lastError = payload.message;
     setStatus(current, "Retrying");
   } else if (payload.type === "changed") {
     const why = "the file on the server has changed";
+    current.lastError = why;
     setStatus(current, "Needs attention", `${why}. Start over or Delete, which both remove what has downloaded. Resume checks again.`);
     announce(`${name.textContent}: needs attention, ${why}`);
   } else if (payload.type === "finished") {
     current.unfinished = false;
+    current.location = payload.path;
     bar.max = bar.value = 1;
     current.percent.textContent = "100%";
     // A file of unknown size never said how big it was.
@@ -477,14 +573,18 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
       saved.textContent += ". Your computer won't warn before opening it: it couldn't be marked as from the internet.";
     }
     if (!payload.earlier) announce(`${name.textContent}: finished. ${saved.textContent}`);
-    current.extra.replaceChildren(saved, checksumForm(name.textContent ?? "", payload.path));
+    current.extra.replaceChildren(saved);
+    current.checksum = checksumForm(name.textContent ?? "", payload.path);
+    if (payload.id === shown) panel.querySelector("#checksum")!.replaceChildren(current.checksum);
   } else {
     current.unfinished = payload.resumable;
     // Unless it is all there and only the renaming failed.
     if (!payload.resumable && !(bar.hasAttribute("value") && bar.value === bar.max)) lose(current);
+    current.lastError = payload.message;
     setStatus(current, "Failed", payload.message);
     announce(`${name.textContent}: failed: ${payload.message}`);
   }
+  if (payload.id === shown) showDetails();
 });
 
 await __TAURI__.core.invoke("restore", {});
@@ -495,8 +595,13 @@ form.addEventListener("submit", async (event) => {
   if (!link) return;
   error.textContent = "";
   try {
-    const { name } = row(await __TAURI__.core.invoke<number>("add", { link, streams: streams.valueAsNumber }));
-    name.textContent ||= link;
+    const args = { link, streams: streams.valueAsNumber };
+    const [id, folder] = await __TAURI__.core.invoke<[number, string]>("add", args);
+    const made = row(id);
+    made.name.textContent ||= link;
+    // One that fails before the server answers is never "started".
+    made.link ||= link;
+    made.location ||= folder;
     input.value = "";
   } catch (refused) {
     error.textContent = String(refused);

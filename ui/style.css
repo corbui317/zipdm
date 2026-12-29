@@ -20,8 +20,14 @@ tbody tr { -webkit-user-select: none; user-select: none; cursor: default; }
 .extra, td:nth-child(4) { -webkit-user-select: text; user-select: text; }
 tbody tr[aria-selected="true"] { background: #3b82f640; }
 td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 8em; width: 100%; }
-td form { display: flex; gap: 4px; margin-top: 4px; }
-td input, td button { padding: 2px 6px; }
+#panel { box-sizing: border-box; width: 32em; max-width: calc(100% - 2em); }
+#panel h2, #panel dd { overflow-wrap: anywhere; }
+#panel h2 { margin-top: 0; font-size: 1.2em; }
+#panel h3 { font-size: 1em; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
+dd { margin: 0; }
+#checksum form { display: flex; gap: 4px; margin-bottom: 4px; }
+#checksum { margin-bottom: 12px; }
 td:nth-child(4) { white-space: normal; min-width: 9em; }
 td:last-child { white-space: normal; min-width: 5em; }
 progress { width: 6em; }

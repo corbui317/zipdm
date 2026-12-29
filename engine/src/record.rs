@@ -21,6 +21,8 @@ pub struct Record {
     /// Stopped because the server has a different file now.
     #[serde(default)]
     pub changed: bool,
+    #[serde(default)]
+    pub error: Option<String>,
     /// Where the finished file went, and whether it could be marked as from the internet.
     #[serde(default)]
     pub finished: Option<(PathBuf, bool)>,
@@ -40,6 +42,15 @@ pub struct Part {
     pub start: u64,
     pub end: u64,
     pub done: u64,
+}
+
+impl Part {
+    /// The bytes written, and how many there are to write, if the end is known.
+    pub fn progress(&self, total: Option<u64>) -> (u64, Option<u64>) {
+        // A server that sends no parts leaves the end open, though it may have said the size.
+        let end = Some(self.end).filter(|&end| end != u64::MAX).or(total);
+        (self.done, end.map(|end| end.saturating_sub(self.start)))
+    }
 }
 
 impl Record {

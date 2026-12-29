@@ -30,10 +30,16 @@ pub enum Event {
         id: u64,
         name: String,
         total: Option<u64>,
-        /// False when a pause or a restart means downloading from the beginning.
-        resumable: bool,
+        /// False when a pause or a restart means downloading from the beginning. None until the server
+        /// has answered.
+        resumable: Option<bool>,
         /// Seconds since 1970; 0 when unknown.
         added: u64,
+        link: String,
+        /// Where the file is being saved.
+        folder: PathBuf,
+        /// Why it last failed, kept across restarts.
+        error: Option<String>,
     },
     Progress {
         id: u64,
@@ -41,6 +47,8 @@ pub enum Event {
         total: Option<u64>,
         /// Bytes a second, over the last couple of seconds.
         speed: u64,
+        /// For each stream, the bytes it has and how many it is to fetch, if that is known.
+        streams: Vec<(u64, Option<u64>)>,
     },
     Paused {
         id: u64,
@@ -51,6 +59,8 @@ pub enum Event {
     /// The connection is down, and it will be tried again after a wait. `pause` or `remove` ends that.
     Retrying {
         id: u64,
+        /// What went wrong.
+        message: String,
     },
     /// The server has a different file now. What was downloaded is kept until `start_over` or `remove`.
     Changed {
@@ -155,6 +165,7 @@ impl Engine {
             paused: false,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
+            error: None,
             finished: None,
             name: None,
             temporary: None,
@@ -466,10 +477,11 @@ impl Download {
                 End::Closed => return self.save().await,
                 // shortcut: one that can't resume starts over on every try, so a server that always cuts it
                 // short uses data until the user stops it; limit the tries if that happens in practice.
-                End::Lost(_) => {
+                End::Lost(message) => {
                     (keep, retrying) = (true, true);
                     {
-                        let record = self.record.lock().unwrap();
+                        let mut record = self.record.lock().unwrap();
+                        record.error = Some(message);
                         // One that can't resume starts from zero each time, so its waits keep growing.
                         if record.resumable && record.downloaded() > before {
                             tries = 0;
@@ -478,7 +490,7 @@ impl Download {
                     self.save().await;
                     // Waiting gives up its place.
                     drop(counted.take());
-                    self.emit(Event::Retrying { id });
+                    self.emit_retrying();
                     let delay = tokio::time::sleep(backoff(tries));
                     tokio::pin!(delay);
                     tries += 1;
@@ -496,7 +508,7 @@ impl Download {
                                 Some(Command::Resume | Command::Remove) => {}
                                 Some(Command::Show) => {
                                     self.announce();
-                                    self.emit(Event::Retrying { id });
+                                    self.emit_retrying();
                                     continue;
                                 }
                                 Some(Command::StartOver) => continue,
@@ -514,6 +526,7 @@ impl Download {
                         let mut record = self.record.lock().unwrap();
                         let kept = keep || (record.resumable && record.name.is_some());
                         record.paused = kept;
+                        record.error = Some(message.clone());
                         kept
                     };
                     if resumable {
@@ -600,7 +613,7 @@ impl Download {
                     Some(Command::Show) => {
                         self.show();
                         if retrying {
-                            self.emit(Event::Retrying { id: self.id });
+                            self.emit_retrying();
                         }
                     }
                     Some(Command::Close) | None => return End::Closed,
@@ -874,18 +887,16 @@ impl Download {
         let downloaded = record.downloaded();
         self.emit(Event::Started {
             id: self.id,
-            resumable: record.resumable,
+            resumable: record.name.is_some().then_some(record.resumable),
+            error: record.error,
             added: record.added,
             total: record.total,
-            name: record.name.unwrap_or(record.link),
+            name: record.name.unwrap_or_else(|| record.link.clone()),
+            link: record.link,
+            folder: record.folder,
         });
         if downloaded > 0 {
-            self.emit(Event::Progress {
-                id: self.id,
-                downloaded,
-                total: record.total,
-                speed: 0,
-            });
+            self.progress(downloaded, 0);
         }
     }
 
@@ -909,13 +920,27 @@ impl Download {
         }
     }
 
+    fn emit_retrying(&self) {
+        let message = self.record.lock().unwrap().error.clone().unwrap_or_default();
+        self.emit(Event::Retrying { id: self.id, message });
+    }
+
     fn progress(&self, downloaded: u64, speed: u64) {
-        let total = self.record.lock().unwrap().total;
+        let (total, streams) = {
+            let record = self.record.lock().unwrap();
+            let streams = record
+                .parts
+                .iter()
+                .map(|part| part.progress(record.total))
+                .collect();
+            (record.total, streams)
+        };
         self.emit(Event::Progress {
             id: self.id,
             downloaded,
             total,
             speed,
+            streams,
         });
     }
 
