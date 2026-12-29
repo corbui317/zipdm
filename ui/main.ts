@@ -3,7 +3,7 @@
 type Download = { id: number } & (
   | { type: "started"; name: string; total: number | null; resumable: boolean | null; added: number; link: string; folder: string; error: string | null }
   | { type: "progress"; downloaded: number; total: number | null; speed: number; streams: Stream[] }
-  | { type: "finished"; path: string; marked: boolean }
+  | { type: "finished"; path: string; marked: boolean; earlier: boolean }
   | { type: "paused" }
   | { type: "removed" }
   | { type: "changed" }
@@ -58,7 +58,7 @@ type Row = {
   left: HTMLElement;
   added: HTMLElement;
   status: Status;
-  // The engine still holds it, so it can be resumed or has a partial file to delete.
+  // Not finished yet, so it can be resumed or has a partial file to delete.
   unfinished: boolean;
   // Null until the server has answered.
   resumable: boolean | null;
@@ -111,7 +111,9 @@ function row(id: number) {
     made.added.textContent = date(Date.now() / 1000);
     tr.tabIndex = -1;
     tr.setAttribute("aria-selected", "false");
-    table.prepend(tr);
+    // Newest on top, though saved downloads report back in any order.
+    tr.dataset.id = String(id);
+    table.insertBefore(tr, allRows().find((other) => Number(other.dataset.id) < id) ?? null);
     rows.set(id, made);
     setStatus(made, "Downloading");
     found = made;
@@ -207,9 +209,16 @@ table.addEventListener("keydown", (event) => {
 
 const dialog = document.querySelector<HTMLDialogElement>("#ask")!;
 
-// Not `confirm()`: the Mac webview never shows it and answers no.
-function ask(question: string, action: string) {
+const trashOption = dialog.querySelector("label")!;
+const trashBox = trashOption.querySelector("input")!;
+const bin = navigator.userAgent.includes("Mac") ? "Trash" : "Recycle Bin";
+
+// Not `confirm()`: the Mac webview never shows it and answers no. `option` words an unticked box.
+function ask(question: string, action: string, option = "") {
   if (dialog.open) return Promise.resolve(false);
+  trashBox.checked = false;
+  trashOption.hidden = !option;
+  trashOption.querySelector("span")!.textContent = option;
   dialog.querySelector("p")!.textContent = question;
   dialog.querySelector("#confirm")!.textContent = action;
   dialog.returnValue = "";
@@ -328,18 +337,50 @@ function drop(id: number) {
   refresh();
 }
 
+const isFinished = ([, row]: [number, Row]) => row.status === "Finished";
+
 async function remove() {
   const chosen = selected();
   const partial = chosen.filter(([, row]) => row.unfinished);
-  if (partial.length && !(await ask(`Delete ${names(partial)} and what has downloaded?`, "Delete"))) return;
-  for (const [id, row] of chosen) {
-    // Finished files are kept: this only takes them off the list.
-    if (row.unfinished) void __TAURI__.core.invoke("remove", { id });
-    else {
-      announce(`${row.name.textContent}: removed from the list`);
-      drop(id);
+  const finished = chosen.filter(isFinished);
+  let trashed = new Set<number>();
+  if (partial.length || finished.length) {
+    let question = `Delete ${names(partial)} and what has downloaded?`;
+    if (finished.length) {
+      question = `Delete ${names(chosen)} from the list?`;
+      if (partial.length) question += " What the unfinished ones have downloaded is removed too.";
     }
+    const files = finished.length === 1 ? "file" : `${finished.length} finished files`;
+    const option = finished.length ? `Also move the ${files} to the ${bin}` : "";
+    if (!(await ask(question, "Delete", option))) return;
+    if (trashBox.checked) trashed = new Set(finished.map(([id]) => id));
   }
+  error.textContent = "";
+  for (const [id, row] of chosen) {
+    if (!row.unfinished && !isFinished([id, row])) {
+      // A failed download with nothing kept: the engine has already forgotten it.
+      announce(`${row.name.textContent}: removed`);
+      drop(id);
+      continue;
+    }
+    // Clear finished or a second Delete may have taken it while an earlier file was moving.
+    if (!rows.has(id)) continue;
+    if (trashed.has(id)) {
+      try {
+        const found = await __TAURI__.core.invoke<boolean>("trash", { id });
+        if (!found) announce(`${row.name.textContent}: the file was already gone`);
+      } catch (refused) {
+        // Left listed, so it can be tried again or removed without the file.
+        error.textContent += `${row.name.textContent}: ${refused} `;
+        continue;
+      }
+    }
+    void __TAURI__.core.invoke("remove", { id });
+  }
+}
+
+function clearFinished() {
+  for (const [id] of [...rows].filter(isFinished)) void __TAURI__.core.invoke("remove", { id });
 }
 
 // One entry for each button and menu item.
@@ -350,6 +391,7 @@ const actions = {
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
   details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
+  "clear-finished": { label: "Clear finished", can: () => [...rows].some(isFinished), run: clearFinished },
 };
 
 const toolbar = document.querySelector<HTMLElement>('[role="toolbar"]')!;
@@ -520,7 +562,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     if (!payload.marked) {
       saved.textContent += ". Your computer won't warn before opening it: it couldn't be marked as from the internet.";
     }
-    announce(`${name.textContent}: finished. ${saved.textContent}`);
+    if (!payload.earlier) announce(`${name.textContent}: finished. ${saved.textContent}`);
     current.extra.replaceChildren(saved);
     current.checksum = checksumForm(name.textContent ?? "", payload.path);
     if (payload.id === shown) panel.querySelector("#checksum")!.replaceChildren(current.checksum);

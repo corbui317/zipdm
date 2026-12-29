@@ -1399,3 +1399,68 @@ async fn a_changed_file_with_no_identifier_is_fetched_whole() {
 
     assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), new);
 }
+
+/// Quits, reopens and returns what is said about the saved downloads, up to the first `Finished`.
+async fn reopened(
+    folder: &Folder,
+    engine: Engine,
+    events: UnboundedReceiver<Event>,
+) -> (Engine, UnboundedReceiver<Event>, Vec<Event>) {
+    quit(engine, events).await;
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    let seen = until(&mut events, finished).await;
+    (engine, events, seen)
+}
+
+#[tokio::test]
+async fn a_finished_download_stays_listed_until_removed_and_its_file_is_kept() {
+    let server = Server::start(vec![("/a.bin", Reply::ok(content(1000)))]).await;
+    let folder = Folder::new("kept-in-list");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    until(&mut events, finished).await;
+
+    let (engine, mut events, seen) = reopened(&folder, engine, events).await;
+    assert!(
+        matches!(&seen[0], Event::Started { name, total: Some(1000), .. } if name == "a.bin"),
+        "{seen:?}"
+    );
+    assert!(matches!(seen.last(), Some(Event::Finished { earlier: true, .. })));
+    assert_eq!(finished_path(&seen), folder.0.join("a.bin"));
+    assert_eq!(engine.running(), 0);
+
+    engine.remove(id);
+    assert_eq!(next(&mut events).await, Event::Removed { id });
+    assert_eq!(folder.names(), ["a.bin"]);
+    quit(engine, events).await;
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    drop(engine);
+    assert_eq!(events.recv().await, None);
+}
+
+#[tokio::test]
+async fn a_finished_file_goes_to_the_trash_only_when_asked_and_only_if_it_is_still_that_file() {
+    // Unique names: these really do land in the trash of whoever runs the tests.
+    let name = format!("zipdm-test-{}.bin", std::process::id());
+    let route = format!("/{name}");
+    let server = Server::start(vec![(&route, Reply::ok(content(1000)))]).await;
+    let folder = Folder::new("trash");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url(&route), folder.0.clone()).unwrap();
+    let path = finished_path(&until(&mut events, finished).await).to_path_buf();
+
+    std::fs::write(&path, b"something else now").unwrap();
+    let refused = engine.trash(id).await.unwrap_err();
+    assert!(refused.contains("has changed"), "{refused}");
+    assert!(path.exists());
+
+    std::fs::write(&path, content(1000)).unwrap();
+    assert_eq!(engine.trash(id).await, Ok(true));
+    assert!(!path.exists());
+    // Already gone, whoever took it.
+    assert_eq!(engine.trash(id).await, Ok(false));
+    engine.remove(id);
+    assert_eq!(next(&mut events).await, Event::Removed { id });
+}
