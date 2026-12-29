@@ -158,7 +158,7 @@ impl Engine {
         Ok((engine, receiver))
     }
 
-    /// How many downloads are under way: not paused, waiting to retry, finished or failed.
+    /// How many downloads are under way: not paused, queued, waiting to retry, finished or failed.
     pub fn running(&self) -> usize {
         self.queue.running()
     }
@@ -213,6 +213,7 @@ impl Engine {
             paused: false,
             forced: false,
             held: false,
+            running: false,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
             error: None,
@@ -232,7 +233,10 @@ impl Engine {
     /// Brings back the downloads from before: finished and paused ones stay so, the rest carry on.
     /// Must be called inside a Tokio runtime.
     pub fn restore(&self) {
-        for (id, record) in record::load_all(&self.state) {
+        let mut records = record::load_all(&self.state);
+        // The ones that were running take their places before any that were waiting.
+        records.sort_by_key(|(_, record)| !record.running);
+        for (id, record) in records {
             if self.downloads.lock().unwrap().contains_key(&id) {
                 self.send(id, Command::Show);
             } else {
@@ -297,10 +301,10 @@ impl Engine {
         // Taken here, not in the task, so places go in the order of adding and show as soon as `add` returns.
         let slot = if record.paused || record.finished.is_some() {
             None
-        } else if record.forced {
+        } else if record.running && (record.forced || !self.queue.settings().stopped) {
             Some(self.queue.force(id))
         } else {
-            self.queue.join(id, false);
+            self.queue.join(id, record.forced);
             self.queue.take(id)
         };
         let download = Download {
@@ -421,8 +425,8 @@ impl Download {
         // until it is paused or stopped some other way, and when trying a changed file again.
         let mut retrying = false;
         let mut tries = 0;
-        // True once it has said it is waiting for a place.
-        let mut queued = false;
+        // Set once it has said it is waiting for a place: whether it said the queue's stop holds it.
+        let mut queued = None;
         loop {
             let (paused, finished) = {
                 let record = self.record.lock().unwrap();
@@ -441,12 +445,10 @@ impl Download {
                 (retrying, tries) = (false, 0);
                 match commands.recv().await {
                     Some(Command::Resume) => {
-                        slot = Some(self.queue.force(self.id));
-                        queued = false;
+                        slot = Some(self.by_hand());
+                        queued = None;
                         {
                             let mut record = self.record.lock().unwrap();
-                            record.forced = true;
-                            record.held = false;
                             record.paused = false;
                             retrying = record.changed;
                             record.changed = false;
@@ -456,12 +458,10 @@ impl Download {
                     Some(Command::Remove) if self.removed() => return,
                     Some(Command::StartOver) => match self.delete_partial() {
                         Ok(()) => {
-                            slot = Some(self.queue.force(self.id));
-                            queued = false;
+                            slot = Some(self.by_hand());
+                            queued = None;
                             {
                                 let mut record = self.record.lock().unwrap();
-                                record.forced = true;
-                                record.held = false;
                                 record.start_over();
                                 record.paused = false;
                                 record.changed = false;
@@ -478,6 +478,8 @@ impl Download {
             }
             let id = self.id;
             if slot.is_none() {
+                // A link that has had to wait isn't a typo just made, so a failure never throws it away.
+                keep = true;
                 let forced = self.record.lock().unwrap().forced;
                 self.queue.join(id, forced);
                 let mut changes = self.queue.changes();
@@ -489,7 +491,7 @@ impl Download {
                         if slot.is_some() {
                             self.record.lock().unwrap().held = false;
                             // Or it would go on showing as waiting until data arrived.
-                            if std::mem::take(&mut queued) {
+                            if queued.take().is_some() {
                                 if retrying {
                                     self.emit_retrying();
                                 } else {
@@ -498,10 +500,10 @@ impl Download {
                             }
                             continue;
                         }
-                        if !queued {
+                        // Said again when the queue is stopped or started meanwhile.
+                        if queued != Some(self.held()) {
                             self.show();
-                            self.emit_queued();
-                            queued = true;
+                            queued = Some(self.emit_queued());
                         }
                         tokio::select! {
                             command = commands.recv() => command,
@@ -516,17 +518,12 @@ impl Download {
                         self.queue.leave(id);
                         self.save().await;
                         self.emit(Event::Paused { id });
-                        queued = false;
+                        queued = None;
                     }
                     Some(Command::Resume) => {
-                        slot = Some(self.queue.force(id));
-                        {
-                            let mut record = self.record.lock().unwrap();
-                            record.forced = true;
-                            record.held = false;
-                        }
+                        slot = Some(self.by_hand());
                         self.save().await;
-                        if std::mem::take(&mut queued) {
+                        if queued.take().is_some() {
                             self.show();
                         }
                     }
@@ -540,11 +537,11 @@ impl Download {
                             return;
                         }
                         self.queue.leave(id);
-                        queued = false;
+                        queued = None;
                     }
                     Some(Command::Show) => {
                         self.announce();
-                        self.emit_queued();
+                        queued = Some(self.emit_queued());
                     }
                     // Only a stopped download is offered it.
                     Some(Command::StartOver) => {}
@@ -552,7 +549,11 @@ impl Download {
                 }
                 continue;
             }
-            let before = self.record.lock().unwrap().downloaded();
+            let before = {
+                let mut record = self.record.lock().unwrap();
+                record.running = true;
+                record.downloaded()
+            };
             let end = match self.run(&mut commands, retrying).await {
                 // A new link that has never answered may be a typo, so that fails straight away.
                 End::Lost(message) if !(keep || self.record.lock().unwrap().name.is_some()) => {
@@ -602,11 +603,7 @@ impl Download {
                 }
                 End::Held => {
                     keep = true;
-                    {
-                        let mut record = self.record.lock().unwrap();
-                        record.forced = false;
-                        record.held = true;
-                    }
+                    self.hold();
                     self.save().await;
                     drop(slot.take());
                 }
@@ -635,6 +632,7 @@ impl Download {
                     {
                         let mut record = self.record.lock().unwrap();
                         record.error = Some(message);
+                        record.running = false;
                         // One that can't resume starts from zero each time, so its waits keep growing.
                         if record.resumable && record.downloaded() > before {
                             tries = 0;
@@ -658,16 +656,11 @@ impl Download {
                                     self.emit(Event::Paused { id });
                                 }
                                 Some(Command::Hold) => {
-                                    {
-                                        let mut record = self.record.lock().unwrap();
-                                        record.forced = false;
-                                        record.held = true;
-                                    }
+                                    self.hold();
                                     self.save().await;
                                 }
                                 Some(Command::Resume) => {
-                                    slot = Some(self.queue.force(id));
-                                    self.record.lock().unwrap().forced = true;
+                                    slot = Some(self.by_hand());
                                     self.save().await;
                                 }
                                 Some(Command::Remove) if self.removed() => return,
@@ -1084,9 +1077,31 @@ impl Download {
         }
     }
 
-    fn emit_queued(&self) {
-        let held = self.record.lock().unwrap().held;
+    /// A place straight away, for a download the user started themself.
+    fn by_hand(&self) -> Slot {
+        let mut record = self.record.lock().unwrap();
+        record.forced = true;
+        record.held = false;
+        self.queue.force(self.id)
+    }
+
+    /// Marks it as stopped along with the queue.
+    fn hold(&self) {
+        let mut record = self.record.lock().unwrap();
+        record.forced = false;
+        record.held = true;
+        record.running = false;
+    }
+
+    /// Whether the queue's stop is what keeps it from running.
+    fn held(&self) -> bool {
+        self.record.lock().unwrap().held && self.queue.settings().stopped
+    }
+
+    fn emit_queued(&self) -> bool {
+        let held = self.held();
         self.emit(Event::Queued { id: self.id, held });
+        held
     }
 
     fn emit_retrying(&self) {

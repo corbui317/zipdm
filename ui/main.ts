@@ -262,17 +262,20 @@ const canStartOver = ([, row]: [number, Row]) => row.status === "Needs attention
 
 const losesProgress = ([, row]: [number, Row]) => !row.resumable && row.downloaded > 0;
 
-// Asks before throwing away what can't be resumed. Returns those asked about, or null if refused.
-async function mayLose(entries: [number, Row][]) {
-  const losing = entries.filter((entry) => canStop(entry) && losesProgress(entry));
-  if (losing.length) {
+// Asks before throwing away what can't be resumed, and again if more gains something to lose while
+// the question is up. False if refused.
+async function mayLose(chosen: () => [number, Row][]) {
+  const asked = new Set<number>();
+  for (;;) {
+    const losing = chosen().filter(([id, row]) => !asked.has(id) && canStop([id, row]) && losesProgress([id, row]));
+    if (!losing.length) return true;
     const question = `The server can't resume ${names(losing)}, so stopping loses what has downloaded.`;
-    if (!(await ask(question, "Stop"))) return null;
+    if (!(await ask(question, "Stop"))) return false;
+    for (const [id] of losing) asked.add(id);
   }
-  return new Set(losing.map(([id]) => id));
 }
 
-// What the queue has stopped or may start, as the engine last had it.
+// As last asked of the engine.
 let queueStopped = false;
 
 async function setQueue(stopped: boolean) {
@@ -288,15 +291,13 @@ async function setQueue(stopped: boolean) {
 }
 
 async function stopQueue() {
-  if (await mayLose([...rows].filter(isRunning))) await setQueue(true);
+  if (await mayLose(() => [...rows].filter(isRunning))) await setQueue(true);
 }
 
 async function stop(chosen: () => [number, Row][], everything = false) {
-  const asked = await mayLose(chosen());
-  if (!asked) return;
-  // Chosen again, as a download may have ended meanwhile. One that only now has something to lose was
-  // never asked about, so it carries on.
-  const targets = chosen().filter((entry) => canStop(entry) && (asked.has(entry[0]) || !losesProgress(entry)));
+  if (!(await mayLose(chosen))) return;
+  // Chosen again, as a download may have ended meanwhile.
+  const targets = chosen().filter(canStop);
   // Before the rest, so that stopping one doesn't start the next.
   if (everything) await setQueue(true);
   for (const [id] of targets) void __TAURI__.core.invoke("pause", { id });

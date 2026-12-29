@@ -48,10 +48,11 @@ impl Drop for Slot {
 
 impl Queue {
     pub fn load(path: PathBuf) -> Queue {
-        let settings = std::fs::read(&path)
+        let mut settings: Settings = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        settings.limit = settings.limit.clamp(1, 32);
         Queue {
             path,
             state: Mutex::new(State {
@@ -74,9 +75,7 @@ impl Queue {
         let mut state = self.state.lock().unwrap();
         change(&mut state.settings);
         self.changed.send_replace(());
-        let new = self.path.with_extension("new");
-        std::fs::write(&new, serde_json::to_vec(&state.settings)?)?;
-        std::fs::rename(new, &self.path)
+        crate::record::replace(&self.path, &serde_json::to_vec(&state.settings)?)
     }
 
     pub fn running(&self) -> usize {

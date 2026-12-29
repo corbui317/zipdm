@@ -21,6 +21,9 @@ pub struct Record {
     /// Stopped along with the queue.
     #[serde(default)]
     pub held: bool,
+    /// Had a place among the running downloads, so it carries on straight away after a restart.
+    #[serde(default)]
+    pub running: bool,
     /// When the link was added, in seconds since 1970; 0 in a record saved before this was kept.
     #[serde(default)]
     pub added: u64,
@@ -112,9 +115,15 @@ pub fn save(path: &Path, record: &Record) -> std::io::Result<()> {
     if let Some(temporary) = &record.temporary {
         File::options().write(true).open(temporary)?.sync_data()?;
     }
-    let new = path.with_extension("json.new");
+    replace(path, &serde_json::to_vec(record)?)
+}
+
+/// Writes `bytes` to `path` in one step: a crash or power cut leaves the old file or the new one.
+pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
     let mut file = File::create(&new)?;
-    file.write_all(&serde_json::to_vec(record)?)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(new, path)

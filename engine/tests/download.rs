@@ -1762,3 +1762,78 @@ async fn a_download_waiting_to_retry_lets_the_next_one_start() {
     finish_of(&mut events, next_up).await;
     finish_of(&mut events, first).await;
 }
+
+#[tokio::test]
+async fn a_network_drop_keeps_the_downloads_still_waiting_their_turn() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-offline");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(1).unwrap();
+    for path in ["/a", "/b", "/c"] {
+        engine.add(&server.url(path), folder.0.clone()).unwrap();
+    }
+    until(&mut events, |e| matches!(e, Event::Progress { .. })).await;
+    server.go_down();
+    let mut waiting = Vec::new();
+    while waiting.len() < 3 {
+        match next(&mut events).await {
+            Event::Retrying { id, .. } if !waiting.contains(&id) => waiting.push(id),
+            Event::Failed { message, .. } => panic!("thrown away: {message}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn after_a_restart_the_running_ones_carry_on_and_waiting_ones_keep_to_the_limit() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-restart");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(1).unwrap();
+    engine.add(&server.url("/a"), folder.0.clone()).unwrap();
+    let second = engine.add(&server.url("/b"), folder.0.clone()).unwrap();
+    queued(&mut events, second, false).await;
+    engine.resume(second);
+    until(&mut events, |e| matches!(e, Event::Progress { id: 2, .. })).await;
+    engine.close().await;
+    quit(engine, events).await;
+
+    // Both were running, one over the limit.
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    assert_eq!(engine.running(), 2);
+
+    // Hand-started ones that lose the connection give up their places, and don't all take one back.
+    server.go_down();
+    let mut waiting = Vec::new();
+    while waiting.len() < 2 {
+        if let Event::Retrying { id, .. } = next(&mut events).await {
+            waiting.push(id);
+        }
+    }
+    engine.close().await;
+    quit(engine, events).await;
+    let (engine, _events) = folder.engine();
+    engine.restore();
+    assert_eq!(engine.running(), 1);
+}
+
+#[tokio::test]
+async fn starting_the_queue_again_stops_calling_a_download_stopped() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-again");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(1).unwrap();
+    engine.add(&server.url("/a"), folder.0.clone()).unwrap();
+    let second = engine.add(&server.url("/b"), folder.0.clone()).unwrap();
+    queued(&mut events, second, false).await;
+    engine.resume(second);
+    until(&mut events, |e| matches!(e, Event::Progress { id: 2, .. })).await;
+    engine.stop_queue().unwrap();
+    queued(&mut events, second, true).await;
+    engine.start_queue().unwrap();
+    queued(&mut events, second, false).await;
+}
