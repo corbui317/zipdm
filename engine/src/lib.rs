@@ -53,7 +53,7 @@ pub enum Event {
     Finished {
         id: u64,
         path: PathBuf,
-        /// False when the file couldn't be marked as from the internet, so Windows won't warn.
+        /// False when the file couldn't be marked as from the internet, so the system won't warn.
         marked: bool,
     },
     Failed {
@@ -90,10 +90,18 @@ impl Engine {
     pub fn new(state: PathBuf) -> Result<(Engine, mpsc::UnboundedReceiver<Event>), String> {
         std::fs::create_dir_all(&state).map_err(save_error)?;
         let lock = std::fs::File::create(state.join("lock")).map_err(save_error)?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => "zipdm is already running.".to_string(),
-            std::fs::TryLockError::Error(error) => save_error(error),
-        })?;
+        // A Mac starts the updated zipdm before the old one has exited, so give that one time to let go.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err("zipdm is already running.".to_string()),
+                Err(std::fs::TryLockError::Error(error)) => return Err(save_error(error)),
+            }
+        }
         let (events, receiver) = mpsc::unbounded_channel();
         let client = reqwest::Client::builder()
             .user_agent(concat!("zipdm/", env!("CARGO_PKG_VERSION")))
@@ -986,9 +994,35 @@ async fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     stream.sync_all().await
 }
 
-#[cfg(not(windows))]
+/// Marks the file the way browsers do, so that Gatekeeper asks before it is first opened.
+#[cfg(target_os = "macos")]
+async fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs());
+    // Flags, time, who downloaded it, and an event id we have none of.
+    let value = format!("0081;{seconds:x};zipdm;");
+    // SAFETY: both strings are NUL-terminated and `value` outlives the call, which only reads them.
+    let failed = unsafe {
+        libc::setxattr(
+            name.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if failed != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    File::open(path).await?.sync_all().await
+}
+
+/// No mark on other systems, and saying so beats claiming one.
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn mark_from_internet(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn save_error(error: std::io::Error) -> String {
