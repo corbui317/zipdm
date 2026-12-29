@@ -2,17 +2,19 @@
 
 mod checksum;
 mod name;
+mod record;
 
 pub use checksum::verify;
 
 use bytes::Bytes;
+use record::{Part, Record, Shared};
 use reqwest::{header, Response, StatusCode};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -23,10 +25,13 @@ use tokio::time::Instant;
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
+    /// Also sent again each time a paused or restored download shows up or carries on.
     Started {
         id: u64,
         name: String,
         total: Option<u64>,
+        /// False when a pause or a restart means downloading from the beginning.
+        resumable: bool,
     },
     Progress {
         id: u64,
@@ -34,6 +39,12 @@ pub enum Event {
         total: Option<u64>,
         /// Bytes a second, over the last couple of seconds.
         speed: u64,
+    },
+    Paused {
+        id: u64,
+    },
+    Removed {
+        id: u64,
     },
     Finished {
         id: u64,
@@ -44,19 +55,48 @@ pub enum Event {
     Failed {
         id: u64,
         message: String,
+        /// The progress is kept, and `resume` carries on from it.
+        resumable: bool,
     },
+}
+
+enum Command {
+    Pause,
+    Resume,
+    Remove,
+    /// Say again what this download is, for an interface that has just started listening.
+    Show,
 }
 
 pub struct Engine {
     client: reqwest::Client,
     events: mpsc::UnboundedSender<Event>,
+    state: PathBuf,
     next_id: AtomicU64,
     running: Arc<AtomicUsize>,
     streams: AtomicUsize,
+    downloads: Mutex<HashMap<u64, mpsc::UnboundedSender<Command>>>,
+    /// Held so that a second zipdm can't write to the same downloads.
+    _lock: std::fs::File,
 }
 
 impl Engine {
-    pub fn new() -> (Engine, mpsc::UnboundedReceiver<Event>) {
+    /// An engine that keeps its unfinished downloads in the folder `state`.
+    pub fn new(state: PathBuf) -> Result<(Engine, mpsc::UnboundedReceiver<Event>), String> {
+        std::fs::create_dir_all(&state).map_err(save_error)?;
+        let lock = std::fs::File::create(state.join("lock")).map_err(save_error)?;
+        // A Mac starts the updated zipdm before the old one has exited, so give that one time to let go.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err("zipdm is already running.".to_string()),
+                Err(std::fs::TryLockError::Error(error)) => return Err(save_error(error)),
+            }
+        }
         let (events, receiver) = mpsc::unbounded_channel();
         let client = reqwest::Client::builder()
             .user_agent(concat!("zipdm/", env!("CARGO_PKG_VERSION")))
@@ -64,19 +104,20 @@ impl Engine {
             .read_timeout(Duration::from_secs(60))
             .build()
             .expect("couldn't start the HTTP client");
-        (
-            Engine {
-                client,
-                events,
-                next_id: AtomicU64::new(1),
-                running: Arc::default(),
-                streams: AtomicUsize::new(8),
-            },
-            receiver,
-        )
+        let engine = Engine {
+            client,
+            events,
+            next_id: AtomicU64::new(record::ids(&state).max().unwrap_or(0) + 1),
+            state,
+            running: Arc::default(),
+            streams: AtomicUsize::new(8),
+            downloads: Mutex::default(),
+            _lock: lock,
+        };
+        Ok((engine, receiver))
     }
 
-    /// How many downloads have neither finished nor failed.
+    /// How many downloads are under way: not paused, finished or failed.
     pub fn running(&self) -> usize {
         self.running.load(Ordering::SeqCst)
     }
@@ -89,89 +130,599 @@ impl Engine {
     /// Starts downloading `link` into `folder`. Must be called inside a Tokio runtime.
     /// A refused link is returned as the error; anything later arrives as an [`Event`].
     pub fn add(&self, link: &str, folder: PathBuf) -> Result<u64, String> {
-        let url = reqwest::Url::parse(link.trim())
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .ok_or("That isn't an HTTP or HTTPS link.")?;
+        let link = link.trim();
+        parse(link)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (client, events) = (self.client.clone(), self.events.clone());
-        let running = self.running.clone();
-        running.fetch_add(1, Ordering::SeqCst);
-        let streams = self.streams.load(Ordering::Relaxed);
-        tokio::spawn(async move {
-            let last = match download(&client, url, &folder, streams, id, &events).await {
-                Ok((path, marked)) => Event::Finished { id, path, marked },
-                Err(message) => Event::Failed { id, message },
-            };
-            // Before the event, so whoever hears it already sees the lower count.
-            running.fetch_sub(1, Ordering::SeqCst);
-            let _ = events.send(last);
-        });
+        let record = Record {
+            link: link.to_string(),
+            folder,
+            streams: self.streams.load(Ordering::Relaxed),
+            paused: false,
+            name: None,
+            temporary: None,
+            total: None,
+            version: Default::default(),
+            resumable: false,
+            parts: Vec::new(),
+        };
+        record::save(&record::path(&self.state, id), &record).map_err(save_error)?;
+        self.spawn(id, record, false);
         Ok(id)
+    }
+
+    /// Brings back the unfinished downloads from before: paused ones stay paused, the rest carry on.
+    /// Must be called inside a Tokio runtime.
+    pub fn restore(&self) {
+        for (id, record) in record::load_all(&self.state) {
+            if self.downloads.lock().unwrap().contains_key(&id) {
+                self.send(id, Command::Show);
+            } else {
+                self.spawn(id, record, true);
+            }
+        }
+    }
+
+    /// Stops the download's traffic, keeping what it has.
+    pub fn pause(&self, id: u64) {
+        self.send(id, Command::Pause);
+    }
+
+    pub fn resume(&self, id: u64) {
+        self.send(id, Command::Resume);
+    }
+
+    /// Forgets an unfinished download and deletes its temporary file.
+    pub fn remove(&self, id: u64) {
+        self.send(id, Command::Remove);
+    }
+
+    fn send(&self, id: u64, command: Command) {
+        if let Some(download) = self.downloads.lock().unwrap().get(&id) {
+            let _ = download.send(command);
+        }
+    }
+
+    fn spawn(&self, id: u64, record: Record, restored: bool) {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        self.downloads.lock().unwrap().insert(id, commands);
+        // Counted here, not in the task, so it shows as soon as `add` returns.
+        let counted = (!record.paused).then(|| Counted::new(&self.running));
+        let download = Download {
+            id,
+            client: self.client.clone(),
+            events: self.events.clone(),
+            running: self.running.clone(),
+            path: record::path(&self.state, id),
+            record: Arc::new(Mutex::new(record)),
+        };
+        tokio::spawn(download.drive(receiver, restored, counted));
     }
 }
 
 const LOST: &str = "The connection was lost before the file was complete.";
+const CHANGED: &str = "The file on the server has changed since the download started.";
 
-async fn download(
-    client: &reqwest::Client,
-    url: reqwest::Url,
-    folder: &Path,
-    streams: usize,
+fn parse(link: &str) -> Result<reqwest::Url, String> {
+    reqwest::Url::parse(link)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or_else(|| "That isn't an HTTP or HTTPS link.".to_string())
+}
+
+/// One of the downloads under way, for as long as it is held.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(running: &Arc<AtomicUsize>) -> Counted {
+        running.fetch_add(1, Ordering::SeqCst);
+        Counted(running.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How a stretch of downloading ended.
+enum End {
+    /// The path, and whether it could be marked as from the internet.
+    Finished(PathBuf, bool),
+    /// All the data is there, but it couldn't be given its name.
+    Unnamed(String),
+    /// It had already finished before zipdm last stopped.
+    Gone,
+    Paused,
+    Removed,
+    /// The engine was dropped.
+    Closed,
+    Failed(String),
+}
+
+struct Download {
     id: u64,
-    events: &mpsc::UnboundedSender<Event>,
-) -> Result<(PathBuf, bool), String> {
-    // Asking for "everything from 0" shows whether the server can send parts, without a second request.
-    let mut response = get(client, url.clone(), Some("bytes=0-".to_string())).await?;
-    let ranged = whole_range(&response);
-    // Some servers can't answer that, or refuse it, or the file is empty. Ask plainly instead.
-    if ranged.is_none() && response.status() != StatusCode::OK {
-        response = get(client, url, None).await?;
-        if response.status() != StatusCode::OK {
-            return Err(format!("The server answered {}.", response.status()));
+    client: reqwest::Client,
+    events: mpsc::UnboundedSender<Event>,
+    running: Arc<AtomicUsize>,
+    /// Where the record is saved.
+    path: PathBuf,
+    record: Shared,
+}
+
+impl Download {
+    /// Lives as long as the download is unfinished, so only one place ever changes its files.
+    /// `keep` is true once the download has outlived a pause or a restart: from then on a failure never
+    /// throws it away, so being offline can't lose the link.
+    async fn drive(
+        self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut keep: bool,
+        // Dropped before the event that says so, so whoever hears it already sees the lower count.
+        mut counted: Option<Counted>,
+    ) {
+        if keep {
+            self.announce();
+        }
+        loop {
+            let paused = self.record.lock().unwrap().paused;
+            if paused {
+                match commands.recv().await {
+                    Some(Command::Resume) => {
+                        counted = Some(Counted::new(&self.running));
+                        self.record.lock().unwrap().paused = false;
+                        self.save().await;
+                    }
+                    Some(Command::Remove) if self.removed() => return,
+                    Some(Command::Show) => self.announce(),
+                    Some(Command::Pause | Command::Remove) => {}
+                    None => return,
+                }
+                continue;
+            }
+            let id = self.id;
+            let end = self.run(&mut commands).await;
+            match end {
+                End::Finished(path, marked) => {
+                    drop(counted.take());
+                    let _ = std::fs::remove_file(&self.path);
+                    return self.emit(Event::Finished { id, path, marked });
+                }
+                End::Unnamed(message) => {
+                    drop(counted.take());
+                    let _ = std::fs::remove_file(&self.path);
+                    return self.emit(Event::Failed {
+                        id,
+                        message,
+                        resumable: false,
+                    });
+                }
+                End::Gone => {
+                    let _ = std::fs::remove_file(&self.path);
+                    return;
+                }
+                End::Paused => {
+                    keep = true;
+                    self.record.lock().unwrap().paused = true;
+                    self.save().await;
+                    drop(counted.take());
+                    self.emit(Event::Paused { id });
+                }
+                End::Removed => {
+                    drop(counted.take());
+                    if self.removed() {
+                        return;
+                    }
+                }
+                End::Closed => return self.save().await,
+                End::Failed(message) => {
+                    let resumable = {
+                        let mut record = self.record.lock().unwrap();
+                        let kept = keep || (record.resumable && record.name.is_some());
+                        record.paused = kept;
+                        kept
+                    };
+                    if resumable {
+                        self.save().await;
+                    } else {
+                        let _ = self.discard();
+                    }
+                    drop(counted.take());
+                    self.emit(Event::Failed {
+                        id,
+                        message,
+                        resumable,
+                    });
+                    if !resumable {
+                        return;
+                    }
+                }
+            }
         }
     }
 
-    let name = name::from_response(&response);
-    if is_compressed(&response, &name) {
-        return Err("The server sent a compressed copy instead of the file.".to_string());
-    }
-    let total = ranged.or(response.content_length());
-    let (file, temporary) = create_new(folder, &format!("{name}.zipdm-part"))
-        .await
-        .map_err(save_error)?;
-    let _ = events.send(Event::Started {
-        id,
-        name: name.clone(),
-        total,
-    });
+    async fn run(&self, commands: &mut mpsc::UnboundedReceiver<Command>) -> End {
+        let fresh = {
+            let mut record = self.record.lock().unwrap();
+            if let Some(temporary) = record.temporary.clone().filter(|_| record.name.is_some()) {
+                let length = match std::fs::metadata(&temporary) {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && record.folder.is_dir() => {
+                        None
+                    }
+                    // An unplugged or offline drive: the data may well still be there.
+                    Err(error) => return End::Failed(format!("Couldn't open the partial file: {error}.")),
+                };
+                let complete = record.resumable && record.parts.iter().all(|p| p.done == p.end - p.start);
+                let held = record
+                    .parts
+                    .iter()
+                    .filter(|p| p.done > 0)
+                    .map(|p| p.start + p.done);
+                if length.is_none() && complete {
+                    return End::Gone;
+                }
+                // A file shorter than the record says was changed by something else.
+                if !record.resumable || length.is_none_or(|l| l < held.max().unwrap_or(0)) {
+                    record.start_over();
+                }
+            }
+            record.name.is_none()
+        };
+        // A fresh one shows itself once the server has named the file.
+        if !fresh {
+            self.show();
+        }
 
-    let streams = ranged.map_or(1, |size| size.min(streams as u64).max(1));
-    let report = |downloaded, speed| {
-        let _ = events.send(Event::Progress {
-            id,
+        let transfer = async {
+            if fresh {
+                self.start().await
+            } else {
+                self.carry_on().await
+            }
+        };
+        tokio::pin!(transfer);
+        // Bytes on hand at recent moments; the oldest is what speed is measured from.
+        let mut samples = VecDeque::from([(Instant::now(), self.record.lock().unwrap().downloaded())]);
+        let period = Duration::from_millis(200);
+        let mut tick = tokio::time::interval_at(Instant::now() + period, period);
+        let mut saved = Instant::now();
+        loop {
+            tokio::select! {
+                done = &mut transfer => match done {
+                    Ok(()) => break,
+                    Err(message) => return End::Failed(message),
+                },
+                // Returning drops the transfer, which stops every stream.
+                command = commands.recv() => match command {
+                    Some(Command::Pause) => return End::Paused,
+                    Some(Command::Remove) => return End::Removed,
+                    Some(Command::Resume) => {}
+                    Some(Command::Show) => self.show(),
+                    None => return End::Closed,
+                },
+                _ = tick.tick() => {
+                    let now = self.record.lock().unwrap().downloaded();
+                    if now > 0 {
+                        self.progress(now, speed(&mut samples, now));
+                    }
+                    // A crash loses no more than this much.
+                    if saved.elapsed() >= Duration::from_secs(1) {
+                        self.save().await;
+                        saved = Instant::now();
+                    }
+                }
+            }
+        }
+        let record = self.record.lock().unwrap().clone();
+        let now = record.downloaded();
+        self.progress(now, speed(&mut samples, now));
+        let (Some(temporary), Some(name)) = (record.temporary, record.name) else {
+            return End::Failed("The download stopped unexpectedly.".to_string());
+        };
+        // On disk before the file gets its real name, so a power cut can't leave a short "finished" file.
+        let synced = match OpenOptions::new().write(true).open(&temporary).await {
+            Ok(file) => file.sync_all().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = synced {
+            return End::Failed(save_error(error));
+        }
+        // Recorded as complete first, so a crash just after the rename doesn't download it all again.
+        self.save().await;
+        // The data is complete from here on, so a failure keeps it.
+        // Marked before it gets its real name, so it never appears under that name unmarked.
+        let marked = mark_from_internet(&temporary).await.is_ok();
+        match take_final_name(&temporary, &record.folder, &name).await {
+            Ok(path) => End::Finished(path, marked),
+            Err(error) => End::Unnamed(format!(
+                "Downloaded, but couldn't rename it: {error}. The file is at {}.",
+                temporary.display()
+            )),
+        }
+    }
+
+    /// Downloads from the beginning.
+    async fn start(&self) -> Result<(), String> {
+        let (link, folder, streams) = {
+            let record = self.record.lock().unwrap();
+            (record.link.clone(), record.folder.clone(), record.streams)
+        };
+        let url = parse(&link)?;
+        let client = &self.client;
+        // Asking for "everything from 0" shows whether the server can send parts, without a second request.
+        let mut response = get(client, url.clone(), Some("bytes=0-".to_string())).await?;
+        let ranged = whole_range(&response);
+        // Some servers can't answer that, or refuse it, or the file is empty. Ask plainly instead.
+        if ranged.is_none() && response.status() != StatusCode::OK {
+            response = get(client, url, None).await?;
+            if response.status() != StatusCode::OK {
+                return Err(format!("The server answered {}.", response.status()));
+            }
+        }
+
+        let name = name::from_response(&response);
+        if is_compressed(&response, &name) {
+            return Err("The server sent a compressed copy instead of the file.".to_string());
+        }
+        let total = ranged.or(response.content_length());
+        let size = ranged.unwrap_or(0);
+        let streams = ranged.map_or(1, |size| size.min(streams as u64).max(1));
+        let start = |i: u64| size / streams * i + i.min(size % streams);
+        let spans: Vec<(u64, u64)> = (0..streams).map(|i| (start(i), start(i + 1))).collect();
+
+        // Made and recorded with no await between, so a pause can't leave a file nothing knows about.
+        let (file, temporary) = create_new(&folder, &format!("{name}.zipdm-part")).map_err(save_error)?;
+        let file = File::from_std(file);
+        {
+            let mut record = self.record.lock().unwrap();
+            record.name = Some(name);
+            record.temporary = Some(temporary.clone());
+            record.total = total;
+            record.version = version(&response);
+            // With no tag or date, a changed file of the same size would be joined onto the old one.
+            record.resumable = size > 0 && record.version[..2].iter().any(Option::is_some);
+            record.parts = spans
+                .iter()
+                .map(|&(start, end)| Part {
+                    start,
+                    end: if ranged.is_some() { end } else { u64::MAX },
+                    done: 0,
+                })
+                .collect();
+        }
+        self.show();
+        if streams > 1 {
+            make_sparse(&file);
+        }
+        // Not `save`: a pause or remove could drop that half way, and it would finish after them.
+        let record = self.record.lock().unwrap().clone();
+        let _ = record::save(&self.path, &record);
+
+        let mut writers = JoinSet::new();
+        let opening = open_parts(
+            client,
+            response.url().clone(),
+            version(&response),
+            spans[1..].iter().copied(),
+            size,
+        );
+        // How much more the first stream writes once it reaches the second part: nothing, or all the rest.
+        let (decide, rest) = oneshot::channel();
+        let rest = (streams > 1).then_some(rest);
+        let first_length = if streams > 1 { Some(spans[0].1) } else { total };
+        writers.spawn(receive(
+            response,
+            file,
+            first_length,
+            rest,
+            self.record.clone(),
+            0,
+        ));
+        if streams > 1 {
+            match opening.await {
+                Some(parts) => {
+                    for (i, (from, to, response)) in parts_in_order(parts).into_iter().enumerate() {
+                        self.write_part(&mut writers, &temporary, i + 1, from, to, response)
+                            .await?;
+                    }
+                    let _ = decide.send(0);
+                }
+                None => {
+                    let mut record = self.record.lock().unwrap();
+                    record.parts.truncate(1);
+                    record.parts[0].end = size;
+                    drop(record);
+                    let _ = decide.send(size - spans[0].1);
+                }
+            }
+        }
+        finish(writers).await
+    }
+
+    /// Fetches what is missing of each part, after checking the server still has the same file.
+    async fn carry_on(&self) -> Result<(), String> {
+        let record = self.record.lock().unwrap().clone();
+        let url = parse(&record.link)?;
+        let (Some(temporary), Some(total)) = (record.temporary, record.total) else {
+            return Err("The download stopped unexpectedly.".to_string());
+        };
+        let mut missing = record
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| part.done < part.end - part.start)
+            .map(|(i, part)| (i, part.start + part.done, part.end));
+        let Some((i, from, to)) = missing.next() else {
+            return Ok(());
+        };
+        let range = format!("bytes={from}-{}", to - 1);
+        let first = get(&self.client, url, Some(range)).await?;
+        match content_range(&first) {
+            Some(range) if range == (from, to - 1, total) && version(&first) == record.version => {}
+            Some((_, _, size)) if size != total || version(&first) != record.version => {
+                return Err(CHANGED.to_string())
+            }
+            _ if first.status() == StatusCode::RANGE_NOT_SATISFIABLE => return Err(CHANGED.to_string()),
+            _ => {
+                return Err(format!(
+                    "The server wouldn't continue: it answered {}.",
+                    first.status()
+                ))
+            }
+        }
+        let url = first.url().clone();
+        let mut writers = JoinSet::new();
+        self.write_part(&mut writers, &temporary, i, from, to, first)
+            .await?;
+
+        let mut others: Vec<_> = missing.collect();
+        let spans = others.iter().map(|&(_, from, to)| (from, to));
+        let open = |spans| open_parts(&self.client, url.clone(), record.version.clone(), spans, total);
+        if let Some(parts) = open(spans.collect::<Vec<_>>().into_iter()).await {
+            for ((i, ..), (from, to, response)) in others.drain(..).zip(parts_in_order(parts)) {
+                self.write_part(&mut writers, &temporary, i, from, to, response)
+                    .await?;
+            }
+        }
+        finish(writers).await?;
+        // A server that limits connections gets the remaining parts one at a time.
+        for (i, from, to) in others {
+            let mut tries = 3;
+            let (from, to, response) = loop {
+                if let Some(part) = open(vec![(from, to)].into_iter())
+                    .await
+                    .and_then(|mut parts| parts.pop())
+                {
+                    break part;
+                }
+                tries -= 1;
+                if tries == 0 {
+                    return Err("The server wouldn't send the rest of the file.".to_string());
+                }
+                // It may not have noticed yet that the last connection closed.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            let mut writer = JoinSet::new();
+            self.write_part(&mut writer, &temporary, i, from, to, response)
+                .await?;
+            finish(writer).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_part(
+        &self,
+        writers: &mut JoinSet<Result<(), String>>,
+        temporary: &Path,
+        part: usize,
+        from: u64,
+        to: u64,
+        response: Response,
+    ) -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(temporary)
+            .await
+            .map_err(save_error)?;
+        file.seek(SeekFrom::Start(from)).await.map_err(save_error)?;
+        let length = Some(to - from);
+        writers.spawn(receive(response, file, length, None, self.record.clone(), part));
+        Ok(())
+    }
+
+    /// Tells the interface what this download is and how far it has got.
+    fn show(&self) {
+        let record = self.record.lock().unwrap().clone();
+        let downloaded = record.downloaded();
+        self.emit(Event::Started {
+            id: self.id,
+            resumable: record.resumable,
+            total: record.total,
+            name: record.name.unwrap_or(record.link),
+        });
+        if downloaded > 0 {
+            self.emit(Event::Progress {
+                id: self.id,
+                downloaded,
+                total: record.total,
+                speed: 0,
+            });
+        }
+    }
+
+    fn announce(&self) {
+        self.show();
+        if self.record.lock().unwrap().paused {
+            self.emit(Event::Paused { id: self.id });
+        }
+    }
+
+    fn progress(&self, downloaded: u64, speed: u64) {
+        let total = self.record.lock().unwrap().total;
+        self.emit(Event::Progress {
+            id: self.id,
             downloaded,
             total,
             speed,
         });
-    };
-    let fetched = fetch(client, response, total, streams, file, &temporary, report).await;
-    if let Err(message) = fetched {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(message);
     }
-    // The data is complete from here on, so a failure keeps it.
-    // Marked before it gets its real name, so it never appears under that name unmarked.
-    let marked = mark_from_internet(&temporary).await.is_ok();
-    let path = take_final_name(&temporary, folder, &name)
-        .await
-        .map_err(|error| {
-            format!(
-                "Downloaded, but couldn't rename it: {error}. The file is at {}.",
-                temporary.display()
-            )
-        })?;
-    Ok((path, marked))
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// shortcut: a failed save isn't reported; while running it is tried again a second later.
+    async fn save(&self) {
+        let record = self.record.lock().unwrap().clone();
+        let path = self.path.clone();
+        let _ = tokio::task::spawn_blocking(move || record::save(&path, &record)).await;
+    }
+
+    /// Deletes the temporary file and the record. On failure both are left.
+    fn discard(&self) -> std::io::Result<()> {
+        let temporary = self.record.lock().unwrap().temporary.clone();
+        if let Some(temporary) = temporary {
+            match std::fs::remove_file(temporary) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+        Ok(())
+    }
+
+    /// False when the file couldn't be deleted: the download stays, so it can be removed again.
+    fn removed(&self) -> bool {
+        let id = self.id;
+        match self.discard() {
+            Ok(()) => self.emit(Event::Removed { id }),
+            Err(error) => {
+                self.record.lock().unwrap().paused = true;
+                self.emit(Event::Failed {
+                    id,
+                    message: format!("Couldn't delete the partial file: {error}."),
+                    resumable: true,
+                });
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn parts_in_order(mut parts: Vec<(u64, u64, Response)>) -> Vec<(u64, u64, Response)> {
+    parts.sort_by_key(|&(from, ..)| from);
+    parts
+}
+
+/// Waits for every stream, stopping the others as soon as one fails.
+/// shortcut: a stream that drops stops the whole download; the retry ticket should refetch just its part.
+async fn finish(mut writers: JoinSet<Result<(), String>>) -> Result<(), String> {
+    while let Some(done) = writers.join_next().await {
+        done.map_err(|_| "The download stopped unexpectedly.".to_string())??;
+    }
+    Ok(())
 }
 
 async fn get(client: &reqwest::Client, url: reqwest::Url, range: Option<String>) -> Result<Response, String> {
@@ -215,90 +766,6 @@ fn whole_range(response: &Response) -> Option<u64> {
         .map(|(_, _, total)| total)
 }
 
-/// Writes the file, in `streams` parts when the server sends every one of them, and reports progress.
-/// shortcut: a stream that drops fails the whole download; the retry ticket should refetch just its part.
-async fn fetch(
-    client: &reqwest::Client,
-    first: Response,
-    total: Option<u64>,
-    streams: u64,
-    file: File,
-    temporary: &Path,
-    report: impl Fn(u64, u64),
-) -> Result<(), String> {
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let mut writers = JoinSet::new();
-    // How much more the first stream writes once it reaches the second part: nothing, or all the rest.
-    let (decide, rest) = oneshot::channel();
-    let mut decide = Some(decide);
-    let size = total.unwrap_or(0);
-    let start = |i: u64| size / streams * i + i.min(size % streams);
-    let first_length = if streams > 1 { Some(start(1)) } else { total };
-    if streams > 1 {
-        make_sparse(&file);
-    }
-    let spans = (1..streams).map(|i| (start(i), start(i + 1)));
-    let opening = open_parts(client, first.url().clone(), version(&first), spans, size);
-    tokio::pin!(opening);
-    let rest = (streams > 1).then_some(rest);
-    writers.spawn(receive(first, file, first_length, rest, downloaded.clone()));
-
-    // Bytes on hand at recent moments; the oldest is what speed is measured from.
-    let mut samples = VecDeque::from([(Instant::now(), 0)]);
-    let period = Duration::from_millis(200);
-    let mut tick = tokio::time::interval_at(Instant::now() + period, period);
-    let mut finished = Vec::new();
-    loop {
-        tokio::select! {
-            parts = &mut opening, if streams > 1 && decide.is_some() => {
-                let more = match parts {
-                    Some(parts) => {
-                        for (from, to, response) in parts {
-                            let mut file = OpenOptions::new()
-                                .write(true)
-                                .open(temporary)
-                                .await
-                                .map_err(save_error)?;
-                            file.seek(SeekFrom::Start(from)).await.map_err(save_error)?;
-                            let length = Some(to - from);
-                            writers.spawn(receive(response, file, length, None, downloaded.clone()));
-                        }
-                        0
-                    }
-                    None => size - start(1),
-                };
-                if let Some(decide) = decide.take() {
-                    let _ = decide.send(more);
-                }
-            }
-            done = writers.join_next() => match done {
-                None => break,
-                Some(Ok(Ok(file))) => finished.push(file),
-                Some(failed) => {
-                    writers.shutdown().await;
-                    return match failed {
-                        Ok(Err(message)) => Err(message),
-                        _ => Err("The download stopped unexpectedly.".to_string()),
-                    };
-                }
-            },
-            _ = tick.tick() => {
-                let now = downloaded.load(Ordering::Relaxed);
-                if now > 0 {
-                    report(now, speed(&mut samples, now));
-                }
-            }
-        }
-    }
-    let now = downloaded.load(Ordering::Relaxed);
-    report(now, speed(&mut samples, now));
-    // On disk before the file gets its real name, so a power cut can't leave a short "finished" file.
-    match finished.first() {
-        Some(file) => file.sync_all().await.map_err(save_error),
-        None => Ok(()),
-    }
-}
-
 /// NTFS zero-fills everything before a far write unless the file is sparse, stalling streams on big files.
 /// shortcut: FAT32 and exFAT have no sparse files and still pay that cost.
 #[cfg(windows)]
@@ -336,9 +803,13 @@ fn speed(samples: &mut VecDeque<(Instant, u64)>, downloaded: u64) -> u64 {
 }
 
 /// What a server says about which version of a file it sent.
-fn version(response: &Response) -> [Option<header::HeaderValue>; 3] {
-    [header::ETAG, header::LAST_MODIFIED, header::CONTENT_ENCODING]
-        .map(|name| response.headers().get(name).cloned())
+fn version(response: &Response) -> [Option<Vec<u8>>; 3] {
+    [header::ETAG, header::LAST_MODIFIED, header::CONTENT_ENCODING].map(|name| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.as_bytes().to_vec())
+    })
 }
 
 /// Asks for every span at once. `None` unless the server sends each one exactly, with the same size,
@@ -347,7 +818,7 @@ fn version(response: &Response) -> [Option<header::HeaderValue>; 3] {
 async fn open_parts(
     client: &reqwest::Client,
     url: reqwest::Url,
-    expected: [Option<header::HeaderValue>; 3],
+    expected: [Option<Vec<u8>>; 3],
     spans: impl Iterator<Item = (u64, u64)>,
     total: u64,
 ) -> Option<Vec<(u64, u64, Response)>> {
@@ -384,15 +855,17 @@ fn is_compressed(response: &Response, name: &str) -> bool {
     packed && !name.to_ascii_lowercase().ends_with("gz")
 }
 
-/// Writes `length` bytes of the response (all of it when unknown) where `file` stands. `rest` then says
-/// how many more to carry on with, for the first stream, whose response runs to the end of the file.
+/// Writes `length` bytes of the response (all of it when unknown) where `file` stands, counting them into
+/// part `part`. `rest` then says how many more to carry on with, for the first stream, whose response
+/// runs to the end of the file.
 async fn receive(
     mut response: Response,
     mut file: File,
     length: Option<u64>,
     mut rest: Option<oneshot::Receiver<u64>>,
-    downloaded: Arc<AtomicU64>,
-) -> Result<File, String> {
+    record: Shared,
+    part: usize,
+) -> Result<(), String> {
     let mut left = length.unwrap_or(u64::MAX);
     let mut piece = Bytes::new();
     loop {
@@ -413,15 +886,16 @@ async fn receive(
         }
         let take = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         file.write_all(&piece.split_to(take)).await.map_err(save_error)?;
+        // Tokio writes in the background: only flushed bytes may be counted, or saved progress could
+        // claim data that isn't in the file. It also surfaces the write's error.
+        file.flush().await.map_err(save_error)?;
         left -= take as u64;
-        downloaded.fetch_add(take as u64, Ordering::Relaxed);
+        record.lock().unwrap().parts[part].done += take as u64;
     }
     if length.is_some() && left > 0 {
         return Err(LOST.to_string());
     }
-    // Tokio writes in the background, and `sync_all` alone would swallow the last write's error.
-    file.flush().await.map_err(save_error)?;
-    Ok(file)
+    Ok(())
 }
 
 /// Marks the file the way browsers do, so that Windows gives its usual warnings before running it.
@@ -472,10 +946,10 @@ fn save_error(error: std::io::Error) -> String {
 }
 
 /// Creates `name`, or the next "name (n)" that nothing is using.
-async fn create_new(folder: &Path, name: &str) -> std::io::Result<(File, PathBuf)> {
+fn create_new(folder: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
     for candidate in name::candidates(name) {
         let path = folder.join(candidate);
-        match OpenOptions::new().write(true).create_new(true).open(&path).await {
+        match std::fs::File::options().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),

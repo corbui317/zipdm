@@ -1,0 +1,96 @@
+//! What is saved about an unfinished download, so it survives a quit, a crash or a power cut.
+
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// A record in memory, shared with the streams that add to it.
+pub type Shared = Arc<Mutex<Record>>;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub link: String,
+    pub folder: PathBuf,
+    pub streams: usize,
+    pub paused: bool,
+    /// `None` until the server has first answered; the fields below mean nothing until then.
+    pub name: Option<String>,
+    pub temporary: Option<PathBuf>,
+    pub total: Option<u64>,
+    /// The server's tag, date and encoding for the version of the file the data came from.
+    pub version: [Option<Vec<u8>>; 3],
+    pub resumable: bool,
+    pub parts: Vec<Part>,
+}
+
+/// The bytes from `start` up to `end`, the first `done` of which are written.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Part {
+    pub start: u64,
+    pub end: u64,
+    pub done: u64,
+}
+
+impl Record {
+    pub fn downloaded(&self) -> u64 {
+        self.parts.iter().map(|part| part.done).sum()
+    }
+
+    /// Forgets everything learned from the server, so the download starts over.
+    pub fn start_over(&mut self) {
+        if let Some(temporary) = self.temporary.take() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        self.name = None;
+        self.parts = Vec::new();
+    }
+}
+
+pub fn path(state: &Path, id: u64) -> PathBuf {
+    state.join(format!("{id}.json"))
+}
+
+/// Every readable record in `state`, oldest first.
+pub fn load_all(state: &Path) -> Vec<(u64, Record)> {
+    let mut records: Vec<(u64, Record)> = ids(state)
+        .filter_map(|id| {
+            Some((
+                id,
+                serde_json::from_slice(&std::fs::read(path(state, id)).ok()?).ok()?,
+            ))
+        })
+        .collect();
+    records.sort_by_key(|&(id, _)| id);
+    records
+}
+
+pub fn ids(state: &Path) -> impl Iterator<Item = u64> {
+    std::fs::read_dir(state)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .ok()?
+                .file_name()
+                .to_str()?
+                .strip_suffix(".json")?
+                .parse()
+                .ok()
+        })
+}
+
+/// Writes the record. The data it describes is put on disk first, so it never claims more than the
+/// file holds, and it replaces the old record in one step, so a crash leaves one or the other whole.
+pub fn save(path: &Path, record: &Record) -> std::io::Result<()> {
+    if let Some(temporary) = &record.temporary {
+        File::options().write(true).open(temporary)?.sync_data()?;
+    }
+    let new = path.with_extension("json.new");
+    let mut file = File::create(&new)?;
+    file.write_all(&serde_json::to_vec(record)?)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(new, path)
+}

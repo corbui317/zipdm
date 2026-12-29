@@ -1,6 +1,7 @@
 //! A local HTTP server that can be told to misbehave.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,14 +20,20 @@ pub struct Reply {
     hold: Option<Arc<Notify>>,
     /// Close the connection without answering at all.
     hang_up: bool,
+    /// Send the answer to the first request at full speed, whatever `pace` says.
+    fast_first: bool,
     /// How a request for part of the file is treated. `None` ignores it and sends the whole file.
     parts: Option<Parts>,
+    /// Send the body in pieces of this size, pausing this long after each. `None` sends two halves.
+    pace: Option<(usize, Duration)>,
 }
 
 /// What a server that serves parts does with requests that don't start at the beginning.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Parts {
     Honest,
+    /// Honest, but sends no tag or date.
+    Untagged,
     /// Sends the whole file with a 200.
     Ignored,
     /// Refuses them, like a server that limits connections.
@@ -61,8 +68,27 @@ impl Reply {
             cut_after: None,
             hold: None,
             hang_up: false,
+            fast_first: false,
             parts: None,
+            pace: None,
         }
+    }
+
+    pub fn fast_first(mut self) -> Reply {
+        self.fast_first = true;
+        self
+    }
+
+    /// Sends 100 KB a second.
+    pub fn slowly(mut self) -> Reply {
+        self.pace = Some((2_000, Duration::from_millis(20)));
+        self
+    }
+
+    /// Sends 40 KB a second.
+    pub fn very_slowly(mut self) -> Reply {
+        self.pace = Some((2_000, Duration::from_millis(50)));
+        self
     }
 
     pub fn parts(mut self, parts: Parts) -> Reply {
@@ -101,6 +127,16 @@ impl Reply {
 pub struct Server {
     address: String,
     ranges: Ranges,
+    traffic: Arc<Traffic>,
+}
+
+#[derive(Default)]
+struct Traffic {
+    /// Body bytes sent.
+    sent: AtomicUsize,
+    one_at_a_time: AtomicBool,
+    down: AtomicBool,
+    open: AtomicUsize,
 }
 
 /// The `Range` header of every request, empty when there was none.
@@ -114,12 +150,32 @@ impl Server {
         let address = format!("http://{}", listener.local_addr().unwrap());
         let ranges = Ranges::default();
         let seen = ranges.clone();
+        let traffic = Arc::<Traffic>::default();
+        let counted = traffic.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(serve(socket, routes.clone(), seen.clone()));
+                tokio::spawn(serve(socket, routes.clone(), seen.clone(), counted.clone()));
             }
         });
-        Server { address, ranges }
+        Server {
+            address,
+            ranges,
+            traffic,
+        }
+    }
+
+    pub fn sent(&self) -> usize {
+        self.traffic.sent.load(Ordering::SeqCst)
+    }
+
+    /// From now on, hang up on every request.
+    pub fn go_down(&self) {
+        self.traffic.down.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on, refuse a request that arrives while another is being answered.
+    pub fn limit_to_one_connection(&self) {
+        self.traffic.one_at_a_time.store(true, Ordering::SeqCst);
     }
 
     pub fn ranges(&self) -> Vec<String> {
@@ -131,7 +187,12 @@ impl Server {
     }
 }
 
-async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>, ranges: Ranges) {
+async fn serve(
+    mut socket: TcpStream,
+    routes: Arc<HashMap<String, Reply>>,
+    ranges: Ranges,
+    traffic: Arc<Traffic>,
+) {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -159,9 +220,16 @@ async fn serve(mut socket: TcpStream, routes: Arc<HashMap<String, Reply>>, range
     if reply.parts == Some(Parts::Queued) && !(range.is_empty() || range.starts_with("bytes=0-")) {
         std::future::pending::<()>().await;
     }
-    if !reply.hang_up {
-        let _ = send(&mut socket, reply).await;
+    if traffic.open.fetch_add(1, Ordering::SeqCst) > 0 && traffic.one_at_a_time.load(Ordering::SeqCst) {
+        reply = Reply::status("503 Service Unavailable", Vec::new());
     }
+    if reply.fast_first && range == "bytes=0-" {
+        reply.pace = None;
+    }
+    if !reply.hang_up && !traffic.down.load(Ordering::SeqCst) {
+        let _ = send(&mut socket, reply, &traffic).await;
+    }
+    traffic.open.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Turns a whole-file reply into the answer to `range`.
@@ -185,7 +253,7 @@ fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
                 version = 2;
                 reply.body.iter_mut().for_each(|b| *b = !*b);
             }
-            Parts::Honest | Parts::WrongRange | Parts::Queued | Parts::Rejected => {}
+            Parts::Honest | Parts::Untagged | Parts::WrongRange | Parts::Queued | Parts::Rejected => {}
         }
     }
     if from >= total {
@@ -194,14 +262,18 @@ fn part(mut reply: Reply, parts: Parts, range: &str) -> Reply {
     let shift = usize::from(from > 0 && parts == Parts::WrongRange);
     reply.body = reply.body[from - shift..=to - shift].to_vec();
     reply.status = "206 Partial Content";
+    let tag = match parts {
+        Parts::Untagged => String::new(),
+        _ => format!("\r\nETag: \"{version}\""),
+    };
     reply.header(&format!(
-        "Content-Range: bytes {}-{}/{total}\r\nETag: \"{version}\"",
+        "Content-Range: bytes {}-{}/{total}{tag}",
         from - shift,
         to - shift
     ))
 }
 
-async fn send(socket: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
+async fn send(socket: &mut TcpStream, reply: Reply, traffic: &Traffic) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {}\r\nConnection: close\r\n", reply.status);
     for header in &reply.headers {
         head += &format!("{header}\r\n");
@@ -214,8 +286,11 @@ async fn send(socket: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
 
     let sent = reply.cut_after.unwrap_or(reply.body.len()).min(reply.body.len());
     let mut offset = 0;
-    for piece in reply.body[..sent].chunks((reply.body.len() / 2).max(1)) {
-        if offset > 0 {
+    let (size, pause) = reply
+        .pace
+        .unwrap_or(((reply.body.len() / 2).max(1), Duration::from_millis(1)));
+    for piece in reply.body[..sent].chunks(size) {
+        if offset > 0 && reply.pace.is_none() {
             if let Some(release) = &reply.hold {
                 release.notified().await;
             }
@@ -231,7 +306,8 @@ async fn send(socket: &mut TcpStream, reply: Reply) -> std::io::Result<()> {
         }
         socket.flush().await?;
         offset += piece.len();
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        traffic.sent.fetch_add(piece.len(), Ordering::SeqCst);
+        tokio::time::sleep(pause).await;
     }
     if reply.framing == Framing::Chunked && reply.cut_after.is_none() {
         socket.write_all(b"0\r\n\r\n").await?;

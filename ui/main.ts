@@ -1,10 +1,12 @@
 // A thin layer over the engine: send the link, show what comes back.
 
 type Download = { id: number } & (
-  | { type: "started"; name: string; total: number | null }
+  | { type: "started"; name: string; total: number | null; resumable: boolean }
   | { type: "progress"; downloaded: number; total: number | null; speed: number }
   | { type: "finished"; path: string; marked: boolean }
-  | { type: "failed"; message: string }
+  | { type: "paused" }
+  | { type: "removed" }
+  | { type: "failed"; message: string; resumable: boolean }
 );
 
 declare const __TAURI__: {
@@ -19,20 +21,73 @@ const error = document.querySelector("#error")!;
 // Screen readers hear the outcome, not every progress tick.
 const announce = document.querySelector("#announce")!;
 const list = document.querySelector("ul")!;
-const rows = new Map<number, { name: HTMLElement; bar: HTMLProgressElement; status: HTMLElement }>();
+type Row = {
+  item: HTMLLIElement;
+  name: HTMLElement;
+  bar: HTMLProgressElement;
+  status: HTMLElement;
+  // Pause while running, Resume while stopped.
+  toggle: HTMLButtonElement;
+  remove: HTMLButtonElement;
+  resumable: boolean;
+  stopped: boolean;
+  progress: string;
+};
+const rows = new Map<number, Row>();
+
+function button(label: string) {
+  const made = document.createElement("button");
+  made.type = "button";
+  made.textContent = label;
+  return made;
+}
 
 // Events can arrive before `add` returns, so either side may create the row.
 function row(id: number) {
   let found = rows.get(id);
   if (!found) {
-    const item = document.createElement("li");
-    found = { name: document.createElement("div"), bar: document.createElement("progress"), status: document.createElement("div") };
-    item.append(found.name, found.bar, found.status);
-    list.prepend(item);
-    rows.set(id, found);
-    found.status.textContent = "Starting…";
+    const made: Row = {
+      item: document.createElement("li"),
+      name: document.createElement("div"),
+      bar: document.createElement("progress"),
+      status: document.createElement("div"),
+      toggle: button("Pause"),
+      remove: button("Remove"),
+      resumable: false,
+      stopped: false,
+      progress: "",
+    };
+    made.toggle.hidden = true;
+    made.toggle.addEventListener("click", () => {
+      void __TAURI__.core.invoke(made.stopped ? "resume" : "pause", { id });
+      if (made.stopped) {
+        setStopped(made, false);
+        made.status.className = "";
+        made.status.textContent = "Resuming…";
+      }
+    });
+    made.remove.addEventListener("click", () => {
+      if (confirm(`Remove ${made.name.textContent} and delete what has downloaded?`)) {
+        void __TAURI__.core.invoke("remove", { id });
+      }
+    });
+    made.status.textContent = "Starting…";
+    made.item.append(made.name, made.bar, made.status, made.toggle, made.remove);
+    list.prepend(made.item);
+    rows.set(id, made);
+    found = made;
   }
   return found;
+}
+
+// A download that can't resume has no Pause button: pausing it would lose its progress without warning.
+function setStopped(row: Row, stopped: boolean) {
+  row.stopped = stopped;
+  row.toggle.textContent = stopped ? "Resume" : "Pause";
+  row.toggle.hidden = !stopped && !row.resumable;
+  const label = `${row.toggle.textContent} ${row.name.textContent}`;
+  row.toggle.setAttribute("aria-label", label);
+  row.remove.setAttribute("aria-label", `Remove ${row.name.textContent}`);
 }
 
 function size(bytes: number) {
@@ -90,24 +145,42 @@ function timeLeft(seconds: number) {
 }
 
 await __TAURI__.event.listen<Download>("download", ({ payload }) => {
-  const { name, bar, status } = row(payload.id);
+  if (payload.type === "removed") {
+    const gone = rows.get(payload.id);
+    if (gone) announce.textContent = `${gone.name.textContent}: removed`;
+    gone?.item.remove();
+    rows.delete(payload.id);
+    return;
+  }
+  const current = row(payload.id);
+  const { name, bar, status } = current;
   if (payload.type === "started") {
     name.textContent = payload.name;
     bar.setAttribute("aria-label", payload.name);
+    current.resumable = payload.resumable;
+    setStopped(current, false);
   } else if (payload.type === "progress") {
     const { downloaded, total, speed } = payload;
     if (total) {
       bar.max = total;
       bar.value = downloaded;
-      status.textContent = `${Math.floor((downloaded / total) * 100)}% — ${size(downloaded)} of ${size(total)}`;
+      current.progress = `${Math.floor((downloaded / total) * 100)}% — ${size(downloaded)} of ${size(total)}`;
+      status.textContent = current.progress;
       if (downloaded < total) {
         status.textContent += speed ? ` — ${size(speed)}/s — ${timeLeft((total - downloaded) / speed)} left` : " — stalled";
       }
     } else {
-      status.textContent = `${size(downloaded)} downloaded — ${size(speed)}/s`;
+      current.progress = `${size(downloaded)} downloaded`;
+      status.textContent = `${current.progress} — ${size(speed)}/s`;
     }
+  } else if (payload.type === "paused") {
+    setStopped(current, true);
+    status.textContent = current.progress ? `Paused — ${current.progress}` : "Paused";
+    announce.textContent = `${name.textContent}: paused`;
   } else if (payload.type === "finished") {
     bar.max = bar.value = 1;
+    current.toggle.remove();
+    current.remove.remove();
     status.textContent = `Saved to ${payload.path}`;
     if (!payload.marked) {
       status.textContent += ". Your computer won't warn before opening it: it couldn't be marked as from the internet.";
@@ -115,12 +188,20 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     announce.textContent = status.textContent;
     status.after(checksumForm(name.textContent ?? "", payload.path));
   } else {
-    bar.remove();
+    if (payload.resumable) {
+      setStopped(current, true);
+    } else {
+      bar.remove();
+      current.toggle.remove();
+      current.remove.remove();
+    }
     status.className = "failed";
     status.textContent = `Failed: ${payload.message}`;
     announce.textContent = `${name.textContent}: ${status.textContent}`;
   }
 });
+
+await __TAURI__.core.invoke("restore", {});
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();

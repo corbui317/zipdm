@@ -16,6 +16,28 @@ async fn add(link: String, streams: usize, app: AppHandle, engine: State<'_, Eng
     engine.add(&link, folder)
 }
 
+/// The interface calls this once it is listening, so it hears about every saved download.
+#[tauri::command]
+async fn restore(engine: State<'_, Engine>) -> Result<(), String> {
+    engine.restore();
+    Ok(())
+}
+
+#[tauri::command]
+fn pause(id: u64, engine: State<Engine>) {
+    engine.pause(id);
+}
+
+#[tauri::command]
+fn resume(id: u64, engine: State<Engine>) {
+    engine.resume(id);
+}
+
+#[tauri::command]
+fn remove(id: u64, engine: State<Engine>) {
+    engine.remove(id);
+}
+
 async fn find_update(app: &AppHandle) -> Result<Option<Update>, String> {
     let updater = app.updater().map_err(update_error)?;
     updater.check().await.map_err(update_error)
@@ -34,10 +56,10 @@ async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
 /// Downloads the update, checks its signature, installs it and starts the new version.
 #[tauri::command]
 async fn install_update(app: AppHandle, engine: State<'_, Engine>) -> Result<(), String> {
-    // shortcut: downloads can't resume yet, so an update waits for them. Drop this once they can.
+    // Restarting would interrupt what is downloading. Paused downloads are saved and stay paused.
     let idle = || match engine.running() {
         0 => Ok(()),
-        _ => Err("Downloads are still running. Update when they finish."),
+        _ => Err("Downloads are still running. Pause them, or update when they finish."),
     };
     idle()?;
     let update = find_update(&app).await?.ok_or("There's no update to install.")?;
@@ -58,17 +80,22 @@ async fn verify(path: PathBuf, checksum: String) -> Result<bool, String> {
 }
 
 fn main() {
-    let (engine, mut events) = Engine::new();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(engine)
         .invoke_handler(tauri::generate_handler![
             add,
+            restore,
+            pause,
+            resume,
+            remove,
             verify,
             check_update,
             install_update
         ])
-        .setup(move |app| {
+        .setup(|app| {
+            // Fails when zipdm is already running, which ends this second copy.
+            let (engine, mut events) = Engine::new(app.path().app_data_dir()?.join("downloads"))?;
+            app.manage(engine);
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = events.recv().await {
