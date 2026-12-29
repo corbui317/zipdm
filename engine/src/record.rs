@@ -34,6 +34,9 @@ pub struct Record {
     pub version: [Option<Vec<u8>>; 3],
     pub resumable: bool,
     pub parts: Vec<Part>,
+    /// A temporary file about to be made, until `temporary` names it.
+    #[serde(default)]
+    pub creating: Option<PathBuf>,
 }
 
 /// The bytes from `start` up to `end`, the first `done` of which are written.

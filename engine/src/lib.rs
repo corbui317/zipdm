@@ -173,6 +173,7 @@ impl Engine {
             version: Default::default(),
             resumable: false,
             parts: Vec::new(),
+            creating: None,
         };
         record::save(&record::path(&self.state, id), &record).map_err(save_error)?;
         self.spawn(id, record, false);
@@ -182,10 +183,20 @@ impl Engine {
     /// Brings back the downloads from before: finished and paused ones stay so, the rest carry on.
     /// Must be called inside a Tokio runtime.
     pub fn restore(&self) {
-        for (id, record) in record::load_all(&self.state) {
+        let records = record::load_all(&self.state);
+        let owned: Vec<PathBuf> = records.iter().filter_map(|(_, r)| r.temporary.clone()).collect();
+        for (id, mut record) in records {
             if self.downloads.lock().unwrap().contains_key(&id) {
                 self.send(id, Command::Show);
             } else {
+                // Killed between making the temporary file and saving that it had. Only an empty file
+                // goes, so nothing with data in it is ever lost here.
+                if let Some(path) = record.creating.take() {
+                    let empty = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0);
+                    if empty && !owned.contains(&path) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
                 self.spawn(id, record, true);
             }
         }
@@ -549,6 +560,23 @@ impl Download {
     }
 
     async fn run(&self, commands: &mut mpsc::UnboundedReceiver<Command>, retrying: bool) -> End {
+        // Killed during the rename: the file already has its name, so only the temporary one has to go.
+        let named = {
+            let record = self.record.lock().unwrap();
+            record
+                .temporary
+                .clone()
+                .zip(record.name.as_deref())
+                .and_then(|(temporary, name)| {
+                    let path = final_name_of(&temporary, &record.folder, name)?;
+                    Some((temporary, path))
+                })
+        };
+        if let Some((temporary, path)) = named {
+            let marked = mark_from_internet(&path).await.is_ok();
+            let _ = tokio::fs::remove_file(temporary).await;
+            return End::Finished(path, marked);
+        }
         let fresh = {
             let mut record = self.record.lock().unwrap();
             if let Some(temporary) = record.temporary.clone().filter(|_| record.name.is_some()) {
@@ -702,12 +730,21 @@ impl Download {
         }
 
         // Made and recorded with no await between, so a pause can't leave a file nothing knows about.
-        let (file, temporary) = create_new(&folder, &format!("{name}.zipdm-part")).map_err(save_error)?;
+        // The path is saved before the file is made, so a kill can't either.
+        let claim = |path: &Path| {
+            let mut record = self.record.lock().unwrap();
+            record.creating = Some(path.to_path_buf());
+            let _ = record::save(&self.path, &record);
+        };
+        let (file, temporary) =
+            create_new(&folder, &format!("{name}.zipdm-part"), claim).map_err(save_error)?;
+        kill_point("created");
         let file = File::from_std(file);
         {
             let mut record = self.record.lock().unwrap();
             record.name = Some(name);
             record.temporary = Some(temporary.clone());
+            record.creating = None;
             record.total = total;
             record.version = version(&response);
             // With no tag or date, a changed file of the same size would be joined onto the old one.
@@ -1348,10 +1385,14 @@ fn save_error(error: std::io::Error) -> String {
     format!("Couldn't save the file: {error}.")
 }
 
-/// Creates `name`, or the next "name (n)" that nothing is using.
-fn create_new(folder: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+/// Creates `name`, or the next "name (n)" that nothing is using. `claim` hears each path before it is made.
+fn create_new(folder: &Path, name: &str, claim: impl Fn(&Path)) -> std::io::Result<(std::fs::File, PathBuf)> {
     for candidate in name::candidates(name) {
         let path = folder.join(candidate);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        claim(&path);
         match std::fs::File::options().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1361,12 +1402,30 @@ fn create_new(folder: &Path, name: &str) -> std::io::Result<(std::fs::File, Path
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// The name `temporary` has already been given, if `take_final_name` was cut off half way.
+fn final_name_of(temporary: &Path, folder: &Path, name: &str) -> Option<PathBuf> {
+    // shortcut: looks at the first 100 copies of a name; no one has that many.
+    name::candidates(name)
+        .take(100)
+        .map(|candidate| folder.join(candidate))
+        .find(|path| same_file::is_same_file(temporary, path).unwrap_or(false))
+}
+
+/// Lets the tests kill zipdm at moments too narrow to hit by chance.
+fn kill_point(_at: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var("ZIPDM_KILL_AT").is_ok_and(|at| at == _at) {
+        std::process::abort();
+    }
+}
+
 /// Renames without ever replacing a file. A hard link does that in one step: it fails if the name is taken.
 async fn take_final_name(temporary: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     for candidate in name::candidates(name) {
         let path = folder.join(candidate);
         match tokio::fs::hard_link(temporary, &path).await {
             Ok(()) => {
+                kill_point("linked");
                 let _ = tokio::fs::remove_file(temporary).await;
                 return Ok(path);
             }

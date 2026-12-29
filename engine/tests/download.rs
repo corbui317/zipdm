@@ -1593,3 +1593,50 @@ async fn a_finished_file_goes_to_the_trash_only_when_asked_and_only_if_it_is_sti
     engine.remove(id);
     assert_eq!(next(&mut events).await, Event::Removed { id });
 }
+
+/// Runs the engine on `a.bin` in another process, and returns whether it got to the end.
+fn run_engine(url: &str, folder: &Folder, kill_at: &str) -> bool {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["engine_process", "--exact", "--ignored"])
+        .env("CRASH_URL", url)
+        .env("CRASH_FOLDER", &folder.0)
+        .env("ZIPDM_KILL_AT", kill_at)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_at_either_end_of_a_download_leaves_no_extra_file() {
+    let body = content(100_000);
+    for (label, parts) in [("parts", Parts::Honest), ("whole", Parts::Ignored)] {
+        let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(parts))]).await;
+        for at in ["created", "linked"] {
+            let folder = Folder::new(&format!("kill-{at}-{label}"));
+            let url = server.url("/a.bin");
+            assert!(!run_engine(&url, &folder, at), "never reached {at}");
+            assert!(run_engine(&url, &folder, ""));
+            assert_eq!(folder.names(), ["a.bin"], "{at} {label}");
+            assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), body);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_took_the_claimed_name_is_left_alone() {
+    let body = content(100_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Honest))]).await;
+    let folder = Folder::new("kill-claimed");
+    let url = server.url("/a.bin");
+    assert!(!run_engine(&url, &folder, "created"));
+    std::fs::write(folder.0.join("a.bin.zipdm-part"), "someone else's").unwrap();
+
+    assert!(run_engine(&url, &folder, ""));
+
+    assert_eq!(folder.names(), ["a.bin", "a.bin.zipdm-part"]);
+    assert_eq!(
+        std::fs::read(folder.0.join("a.bin.zipdm-part")).unwrap(),
+        b"someone else's"
+    );
+}
