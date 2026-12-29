@@ -1,6 +1,6 @@
 # zipdm
 
-A free, open-source download manager for Windows and Apple Silicon Macs. Today it downloads a pasted HTTP or HTTPS link to your Downloads folder, in 8 streams when the server allows it, and shows progress, speed and time left. You can pause, resume and remove downloads, and unfinished ones survive quitting, a crash or a restart. Before continuing one, zipdm checks that the server still has the same file, by its size and its ETag or Last-Modified date; if it has changed, zipdm stops and asks whether to start over. A server that sends neither identifier can't be resumed: the download starts from the beginning. If the connection drops or the computer sleeps, zipdm keeps retrying, with waits of up to 30 seconds, until you stop or remove the download. Closing the window leaves zipdm downloading from the Windows tray or the Mac menu bar; choose **Quit zipdm** there (or press Cmd+Q on a Mac) to stop it. It follows the system light or dark setting. Finished files are marked as from the internet, and you can paste a checksum to verify one. zipdm never opens or runs a file. The plan is in [issue #2](https://github.com/corbui317/zipdm/issues/2).
+A free, open-source download manager for Windows and Apple Silicon Macs. Today it downloads a pasted HTTP or HTTPS link to your Downloads folder, in 8 streams when the server allows it, and shows progress, speed and time left. Downloads are listed in a table where you can select several and stop, resume or delete them, and unfinished ones survive quitting, a crash or a restart. Before continuing one, zipdm checks that the server still has the same file, by its size and its ETag or Last-Modified date; if it has changed, zipdm stops and asks whether to start over. A server that sends neither identifier can't be resumed: the download starts from the beginning. If the connection drops or the computer sleeps, zipdm keeps retrying, with waits of up to 30 seconds, until you stop or delete the download. Closing the window leaves zipdm downloading from the Windows tray or the Mac menu bar; choose **Quit zipdm** there (or press Cmd+Q on a Mac) to stop it. It follows the system light or dark setting. Finished files are marked as from the internet, and you can paste a checksum to verify one. zipdm never opens or runs a file. The plan is in [issue #2](https://github.com/corbui317/zipdm/issues/2).
 
 ## Install
 
@@ -49,6 +49,7 @@ Then push a version tag, such as `git tag v0.2.0 && git push origin v0.2.0`. Git
 ```sh
 cargo test -p zipdm-engine   # engine only
 cargo test --workspace       # everything; run `npm run build:ui` first
+npm run test:ui              # interface selection logic; run `npm run build:ui` first
 ```
 
 Engine tests use the engine's public interface against a local server (`engine/tests/server`) that can be told to misbehave. They never use the internet. GitHub builds and tests every push on Windows and macOS.

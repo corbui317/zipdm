@@ -32,6 +32,8 @@ pub enum Event {
         total: Option<u64>,
         /// False when a pause or a restart means downloading from the beginning.
         resumable: bool,
+        /// Seconds since 1970; 0 when unknown.
+        added: u64,
     },
     Progress {
         id: u64,
@@ -149,6 +151,7 @@ impl Engine {
             folder,
             streams: self.streams.load(Ordering::Relaxed),
             paused: false,
+            added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
             name: None,
             temporary: None,
@@ -393,7 +396,8 @@ impl Download {
                 }
                 End::Gone => {
                     let _ = std::fs::remove_file(&self.path);
-                    return;
+                    // Or the interface would show it as downloading for good.
+                    return self.emit(Event::Removed { id });
                 }
                 End::Paused => {
                     keep = true;
@@ -831,6 +835,7 @@ impl Download {
         self.emit(Event::Started {
             id: self.id,
             resumable: record.resumable,
+            added: record.added,
             total: record.total,
             name: record.name.unwrap_or(record.link),
         });

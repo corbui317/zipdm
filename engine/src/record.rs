@@ -15,6 +15,9 @@ pub struct Record {
     pub folder: PathBuf,
     pub streams: usize,
     pub paused: bool,
+    /// When the link was added, in seconds since 1970; 0 in a record saved before this was kept.
+    #[serde(default)]
+    pub added: u64,
     /// Stopped because the server has a different file now.
     #[serde(default)]
     pub changed: bool,

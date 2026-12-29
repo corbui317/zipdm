@@ -1,13 +1,29 @@
 :root { font: 14px system-ui, sans-serif; color-scheme: light dark; }
 body { margin: 16px; }
-form { display: flex; gap: 8px; }
+body > form { display: flex; gap: 8px; }
 label { display: flex; align-items: center; gap: 4px; }
 #streams { flex: none; width: 4em; }
 input { flex: 1; min-width: 0; font: inherit; padding: 6px 8px; }
 button { font: inherit; padding: 6px 16px; }
-ul { list-style: none; padding: 0; }
-li { padding: 10px 0; border-bottom: 1px solid #8884; overflow-wrap: anywhere; }
-progress { width: 100%; }
+[role="toolbar"] { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 8px; }
+[role="toolbar"] button { display: flex; align-items: center; gap: 6px; padding: 6px 12px; }
+[aria-disabled="true"] { opacity: 0.4; }
+svg { width: 14px; height: 14px; fill: currentColor; }
+#scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 6px; border-bottom: 1px solid #8884; text-align: left; vertical-align: top; white-space: nowrap; }
+tbody tr { -webkit-user-select: none; user-select: none; cursor: default; }
+/* Paths and error messages stay copyable. */
+.extra, td:nth-child(4) { -webkit-user-select: text; user-select: text; }
+tbody tr[aria-selected="true"] { background: #3b82f640; }
+td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 8em; width: 100%; }
+td form { display: flex; gap: 4px; margin-top: 4px; }
+td input, td button { padding: 2px 6px; }
+td:nth-child(4) { white-space: normal; min-width: 9em; }
+td:last-child { white-space: normal; min-width: 5em; }
+progress { width: 6em; }
+dialog { max-width: 28em; }
+dialog p { overflow-wrap: anywhere; }
 #update { margin-bottom: 16px; }
 #error:empty { display: none; }
 #error, .failed { color: #c0392b; }
@@ -18,4 +34,3 @@ progress { width: 100%; }
   .matched { color: #5fd38d; }
 }
 #announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-li button { margin: 4px 8px 0 0; }
