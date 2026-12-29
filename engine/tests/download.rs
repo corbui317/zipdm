@@ -697,24 +697,32 @@ async fn a_paused_download_stays_paused_after_reopening_and_can_be_removed() {
 
 #[tokio::test]
 async fn resuming_never_joins_a_different_version_of_the_file() {
-    for parts in [Parts::Changed, Parts::Refused] {
+    for parts in [Parts::Changed, Parts::ChangedLater, Parts::Refused] {
         // Four streams refused at first leave one, which is what gets paused.
         let reply = Reply::ok(content(400_000)).parts(parts).slowly();
         let server = Server::start(vec![("/a.bin", reply)]).await;
         let folder = Folder::new("changed");
         let (engine, mut events) = folder.engine();
+        // Two streams, so `ChangedLater` changes only the second part.
+        engine.set_streams(if parts == Parts::ChangedLater { 2 } else { 8 });
         let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
         progress_past(&mut events, 100_000).await;
         engine.pause(id);
         until(&mut events, paused).await;
 
         engine.resume(id);
-        let seen = until(&mut events, |e| matches!(e, Event::Failed { .. })).await;
+        let seen = until(&mut events, |e| {
+            matches!(e, Event::Failed { .. } | Event::Changed { .. })
+        })
+        .await;
 
-        assert!(
-            matches!(seen.last(), Some(Event::Failed { resumable: true, .. })),
-            "{seen:?}"
-        );
+        match parts {
+            Parts::Refused => assert!(
+                matches!(seen.last(), Some(Event::Failed { resumable: true, .. })),
+                "{seen:?}"
+            ),
+            _ => assert!(matches!(seen.last(), Some(Event::Changed { .. })), "{seen:?}"),
+        }
         assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
     }
 }
@@ -1087,4 +1095,84 @@ async fn a_paused_download_doesnt_count_as_running() {
     assert_eq!(engine.running(), 1);
     until(&mut events, finished).await;
     assert_eq!(engine.running(), 0);
+}
+
+#[tokio::test]
+async fn a_changed_file_keeps_the_old_data_until_the_user_starts_over() {
+    let old = content(400_000);
+    let same_size: Vec<u8> = old.iter().map(|b| !b).collect();
+    let tagged = |body: &[u8], header: &str| Reply::ok(body.to_vec()).header(header).slowly();
+    let cases = [
+        // What changes: the tag, the date, only the size, or the file is now too short to continue.
+        ("ETag: \"a\"", "ETag: \"b\"", same_size.clone()),
+        (
+            "Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT",
+            "Last-Modified: Tue, 02 Jan 2024 00:00:00 GMT",
+            same_size.clone(),
+        ),
+        ("ETag: \"a\"", "ETag: \"a\"", content(500_000)),
+        ("ETag: \"a\"", "ETag: \"b\"", content(10)),
+    ];
+    for (before, after, new) in cases {
+        let reply = tagged(&old, before).parts(Parts::Untagged);
+        let server = Server::start(vec![("/a.bin", reply)]).await;
+        let folder = Folder::new("start-over-changed");
+        let (engine, mut events) = folder.engine();
+        engine.set_streams(1);
+        let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+        progress_past(&mut events, 100_000).await;
+        engine.pause(id);
+        until(&mut events, paused).await;
+        let partial = folder.0.join("a.bin.zipdm-part");
+        let kept = std::fs::read(&partial).unwrap();
+        server.replace("/a.bin", tagged(&new, after).parts(Parts::Untagged));
+
+        engine.resume(id);
+        until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+        assert_eq!(std::fs::read(&partial).unwrap(), kept, "{after}");
+
+        engine.start_over(id);
+        let seen = until(&mut events, finished).await;
+
+        assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), new, "{after}");
+        assert_eq!(folder.names(), ["a.bin"]);
+    }
+}
+
+#[tokio::test]
+async fn a_changed_file_can_be_cancelled() {
+    let reply = Reply::ok(content(400_000)).parts(Parts::Changed).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("cancel-changed");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    engine.resume(id);
+    until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+
+    engine.remove(id);
+    until(&mut events, |e| matches!(e, Event::Removed { .. })).await;
+
+    assert_eq!(folder.names(), Vec::<String>::new());
+}
+
+/// With no tag or date there is nothing to compare, so it never continues: it starts from the beginning.
+#[tokio::test]
+async fn a_changed_file_with_no_identifier_is_fetched_whole() {
+    let server = Server::start(vec![("/a.bin", Reply::ok(content(200_000)).slowly())]).await;
+    let folder = Folder::new("unidentified");
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    let new: Vec<u8> = content(200_000).iter().map(|b| !b).collect();
+    server.replace("/a.bin", Reply::ok(new.clone()));
+
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), new);
 }

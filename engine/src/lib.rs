@@ -46,6 +46,10 @@ pub enum Event {
     Removed {
         id: u64,
     },
+    /// The server has a different file now. What was downloaded is kept until `start_over` or `remove`.
+    Changed {
+        id: u64,
+    },
     Finished {
         id: u64,
         path: PathBuf,
@@ -64,6 +68,7 @@ enum Command {
     Pause,
     Resume,
     Remove,
+    StartOver,
     /// Say again what this download is, for an interface that has just started listening.
     Show,
 }
@@ -168,6 +173,11 @@ impl Engine {
         self.send(id, Command::Remove);
     }
 
+    /// Deletes what a stopped download has and downloads the server's current file.
+    pub fn start_over(&self, id: u64) {
+        self.send(id, Command::StartOver);
+    }
+
     fn send(&self, id: u64, command: Command) {
         if let Some(download) = self.downloads.lock().unwrap().get(&id) {
             let _ = download.send(command);
@@ -227,6 +237,7 @@ enum End {
     Gone,
     Paused,
     Removed,
+    Changed,
     /// The engine was dropped.
     Closed,
     Failed(String),
@@ -266,6 +277,18 @@ impl Download {
                         self.save().await;
                     }
                     Some(Command::Remove) if self.removed() => return,
+                    Some(Command::StartOver) => match self.delete_partial() {
+                        Ok(()) => {
+                            counted = Some(Counted::new(&self.running));
+                            {
+                                let mut record = self.record.lock().unwrap();
+                                record.start_over();
+                                record.paused = false;
+                            }
+                            self.save().await;
+                        }
+                        Err(error) => self.cant_delete(error),
+                    },
                     Some(Command::Show) => self.announce(),
                     Some(Command::Pause | Command::Remove) => {}
                     None => return,
@@ -305,6 +328,13 @@ impl Download {
                     if self.removed() {
                         return;
                     }
+                }
+                End::Changed => {
+                    keep = true;
+                    self.record.lock().unwrap().paused = true;
+                    self.save().await;
+                    drop(counted.take());
+                    self.emit(Event::Changed { id });
                 }
                 End::Closed => return self.save().await,
                 End::Failed(message) => {
@@ -383,13 +413,14 @@ impl Download {
             tokio::select! {
                 done = &mut transfer => match done {
                     Ok(()) => break,
+                    Err(message) if message == CHANGED => return End::Changed,
                     Err(message) => return End::Failed(message),
                 },
                 // Returning drops the transfer, which stops every stream.
                 command = commands.recv() => match command {
                     Some(Command::Pause) => return End::Paused,
                     Some(Command::Remove) => return End::Removed,
-                    Some(Command::Resume) => {}
+                    Some(Command::Resume | Command::StartOver) => {}
                     Some(Command::Show) => self.show(),
                     None => return End::Closed,
                 },
@@ -513,14 +544,15 @@ impl Download {
         ));
         if streams > 1 {
             match opening.await {
-                Some(parts) => {
+                Ok(parts) => {
                     for (i, (from, to, response)) in parts_in_order(parts).into_iter().enumerate() {
                         self.write_part(&mut writers, &temporary, i + 1, from, to, response)
                             .await?;
                     }
                     let _ = decide.send(0);
                 }
-                None => {
+                // shortcut: a file replaced in this first moment isn't noticed until a resume.
+                Err(_) => {
                     let mut record = self.record.lock().unwrap();
                     record.parts.truncate(1);
                     record.parts[0].end = size;
@@ -550,18 +582,14 @@ impl Download {
         };
         let range = format!("bytes={from}-{}", to - 1);
         let first = get(&self.client, url, Some(range)).await?;
-        match content_range(&first) {
-            Some(range) if range == (from, to - 1, total) && version(&first) == record.version => {}
-            Some((_, _, size)) if size != total || version(&first) != record.version => {
-                return Err(CHANGED.to_string())
-            }
-            _ if first.status() == StatusCode::RANGE_NOT_SATISFIABLE => return Err(CHANGED.to_string()),
-            _ => {
-                return Err(format!(
-                    "The server wouldn't continue: it answered {}.",
-                    first.status()
-                ))
-            }
+        if changed(&first, &record.version, total) {
+            return Err(CHANGED.to_string());
+        }
+        if content_range(&first) != Some((from, to - 1, total)) {
+            return Err(format!(
+                "The server wouldn't continue: it answered {}.",
+                first.status()
+            ));
         }
         let url = first.url().clone();
         let mut writers = JoinSet::new();
@@ -571,7 +599,11 @@ impl Download {
         let mut others: Vec<_> = missing.collect();
         let spans = others.iter().map(|&(_, from, to)| (from, to));
         let open = |spans| open_parts(&self.client, url.clone(), record.version.clone(), spans, total);
-        if let Some(parts) = open(spans.collect::<Vec<_>>().into_iter()).await {
+        let opened = open(spans.collect::<Vec<_>>().into_iter()).await;
+        if let Err(true) = opened {
+            return Err(CHANGED.to_string());
+        }
+        if let Ok(parts) = opened {
             for ((i, ..), (from, to, response)) in others.drain(..).zip(parts_in_order(parts)) {
                 self.write_part(&mut writers, &temporary, i, from, to, response)
                     .await?;
@@ -582,11 +614,14 @@ impl Download {
         for (i, from, to) in others {
             let mut tries = 3;
             let (from, to, response) = loop {
-                if let Some(part) = open(vec![(from, to)].into_iter())
-                    .await
-                    .and_then(|mut parts| parts.pop())
-                {
-                    break part;
+                match open(vec![(from, to)].into_iter()).await {
+                    Ok(mut parts) => {
+                        if let Some(part) = parts.pop() {
+                            break part;
+                        }
+                    }
+                    Err(true) => return Err(CHANGED.to_string()),
+                    Err(false) => {}
                 }
                 tries -= 1;
                 if tries == 0 {
@@ -673,6 +708,12 @@ impl Download {
 
     /// Deletes the temporary file and the record. On failure both are left.
     fn discard(&self) -> std::io::Result<()> {
+        self.delete_partial()?;
+        let _ = std::fs::remove_file(&self.path);
+        Ok(())
+    }
+
+    fn delete_partial(&self) -> std::io::Result<()> {
         let temporary = self.record.lock().unwrap().temporary.clone();
         if let Some(temporary) = temporary {
             match std::fs::remove_file(temporary) {
@@ -680,7 +721,6 @@ impl Download {
                 _ => {}
             }
         }
-        let _ = std::fs::remove_file(&self.path);
         Ok(())
     }
 
@@ -690,16 +730,20 @@ impl Download {
         match self.discard() {
             Ok(()) => self.emit(Event::Removed { id }),
             Err(error) => {
-                self.record.lock().unwrap().paused = true;
-                self.emit(Event::Failed {
-                    id,
-                    message: format!("Couldn't delete the partial file: {error}."),
-                    resumable: true,
-                });
+                self.cant_delete(error);
                 return false;
             }
         }
         true
+    }
+
+    fn cant_delete(&self, error: std::io::Error) {
+        self.record.lock().unwrap().paused = true;
+        self.emit(Event::Failed {
+            id: self.id,
+            message: format!("Couldn't delete the partial file: {error}."),
+            resumable: true,
+        });
     }
 }
 
@@ -804,8 +848,23 @@ fn version(response: &Response) -> [Option<Vec<u8>>; 3] {
     })
 }
 
-/// Asks for every span at once. `None` unless the server sends each one exactly, with the same size,
+/// Whether an answer to a request for part of the file shows that it is no longer the same file.
+fn changed(response: &Response, expected: &[Option<Vec<u8>>; 3], total: u64) -> bool {
+    let now = version(response);
+    match response.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            content_range(response).is_some_and(|(_, _, size)| size != total || now != *expected)
+        }
+        StatusCode::RANGE_NOT_SATISFIABLE => true,
+        // The whole file again, under a new tag or date. An error page with neither doesn't count.
+        StatusCode::OK => now[..2].iter().any(Option::is_some) && now[..2] != expected[..2],
+        _ => false,
+    }
+}
+
+/// Asks for every span at once. An error unless the server sends each one exactly, with the same size,
 /// date and tag as the first response (a server that sends no date or tag is compared on size alone).
+/// The error is true when the file has changed.
 /// shortcut: one refusal means one stream; keep the accepted ones when strict servers prove common.
 async fn open_parts(
     client: &reqwest::Client,
@@ -813,7 +872,7 @@ async fn open_parts(
     expected: [Option<Vec<u8>>; 3],
     spans: impl Iterator<Item = (u64, u64)>,
     total: u64,
-) -> Option<Vec<(u64, u64, Response)>> {
+) -> Result<Vec<(u64, u64, Response)>, bool> {
     let mut requests = JoinSet::new();
     for (start, end) in spans {
         let (client, url) = (client.clone(), url.clone());
@@ -827,16 +886,20 @@ async fn open_parts(
     // A server that queues extra connections instead of refusing them must not stall the download.
     let answers = async {
         while let Some(answer) = requests.join_next().await {
-            let (start, end, response) = answer.ok()??;
-            let same =
-                content_range(&response) == Some((start, end - 1, total)) && version(&response) == expected;
-            parts.push(same.then_some((start, end, response))?);
+            let (start, end, response) = answer.ok().flatten().ok_or(false)?;
+            if changed(&response, &expected, total) {
+                return Err(true);
+            }
+            if content_range(&response) != Some((start, end - 1, total)) {
+                return Err(false);
+            }
+            parts.push((start, end, response));
         }
-        Some(parts)
+        Ok(parts)
     };
     tokio::time::timeout(Duration::from_secs(10), answers)
         .await
-        .ok()?
+        .unwrap_or(Err(false))
 }
 
 /// True when the body is a packed form of the file that we didn't ask for.

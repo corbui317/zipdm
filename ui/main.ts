@@ -6,6 +6,7 @@ type Download = { id: number } & (
   | { type: "finished"; path: string; marked: boolean }
   | { type: "paused" }
   | { type: "removed" }
+  | { type: "changed" }
   | { type: "failed"; message: string; resumable: boolean }
 );
 
@@ -26,11 +27,12 @@ type Row = {
   name: HTMLElement;
   bar: HTMLProgressElement;
   status: HTMLElement;
-  // Pause while running, Resume while stopped.
+  // Pause while running, Resume while stopped, Start over once the file has changed.
   toggle: HTMLButtonElement;
   remove: HTMLButtonElement;
   resumable: boolean;
   stopped: boolean;
+  changed: boolean;
   progress: string;
 };
 const rows = new Map<number, Row>();
@@ -55,15 +57,20 @@ function row(id: number) {
       remove: button("Remove"),
       resumable: false,
       stopped: false,
+      changed: false,
       progress: "",
     };
     made.toggle.hidden = true;
     made.toggle.addEventListener("click", () => {
-      void __TAURI__.core.invoke(made.stopped ? "resume" : "pause", { id });
+      void __TAURI__.core.invoke(made.changed ? "start_over" : made.stopped ? "resume" : "pause", { id });
       if (made.stopped) {
-        setStopped(made, false);
         made.status.className = "";
-        made.status.textContent = "Resuming…";
+        made.status.textContent = made.changed ? "Starting over…" : "Resuming…";
+        if (made.changed) {
+          made.progress = "";
+          made.bar.value = 0;
+        }
+        setStopped(made, false);
       }
     });
     made.remove.addEventListener("click", () => {
@@ -83,6 +90,8 @@ function row(id: number) {
 // A download that can't resume has no Pause button: pausing it would lose its progress without warning.
 function setStopped(row: Row, stopped: boolean) {
   row.stopped = stopped;
+  row.changed = false;
+  row.remove.textContent = "Remove";
   row.toggle.textContent = stopped ? "Resume" : "Pause";
   row.toggle.hidden = !stopped && !row.resumable;
   const label = `${row.toggle.textContent} ${row.name.textContent}`;
@@ -177,6 +186,17 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     setStopped(current, true);
     status.textContent = current.progress ? `Paused — ${current.progress}` : "Paused";
     announce.textContent = `${name.textContent}: paused`;
+  } else if (payload.type === "changed") {
+    setStopped(current, true);
+    current.changed = true;
+    current.toggle.textContent = "Start over";
+    current.remove.textContent = "Cancel";
+    current.toggle.setAttribute("aria-label", `Start over ${name.textContent}`);
+    current.remove.setAttribute("aria-label", `Cancel ${name.textContent}`);
+    status.className = "failed";
+    status.textContent =
+      "Stopped: the file on the server has changed. Start over to download the new file, or cancel. Both delete what has downloaded.";
+    announce.textContent = `${name.textContent}: ${status.textContent}`;
   } else if (payload.type === "finished") {
     bar.max = bar.value = 1;
     current.toggle.remove();
