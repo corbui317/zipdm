@@ -278,13 +278,19 @@ install.addEventListener("click", async () => {
 });
 later.addEventListener("click", () => (update.hidden = true));
 
-// shortcut: checked at startup only; check on a timer once zipdm stays running in the tray.
-__TAURI__.core
-  .invoke<string | null>("check_update", {})
-  .then((version) => {
-    if (!version) return;
-    update.hidden = false;
-    offer.textContent = `zipdm ${version} is available.`;
-  })
-  // Offline, or no release yet: nothing to offer.
-  .catch(console.warn);
+function offerUpdate(): void {
+  __TAURI__.core
+    .invoke<string | null>("check_update", {})
+    .then((version) => {
+      // An offer already showing may be part way through installing.
+      if (!version || !update.hidden) return;
+      update.hidden = false;
+      offer.textContent = `zipdm ${version} is available.`;
+    })
+    // Offline, or no release yet: nothing to offer.
+    .catch(console.warn);
+}
+
+// zipdm can stay in the tray for weeks, so look again daily.
+offerUpdate();
+setInterval(offerUpdate, 24 * 60 * 60 * 1000);
