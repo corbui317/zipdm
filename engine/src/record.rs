@@ -1,4 +1,4 @@
-//! What is saved about an unfinished download, so it survives a quit, a crash or a power cut.
+//! What is saved about each listed download, so it survives a quit, a crash or a power cut.
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -21,6 +21,9 @@ pub struct Record {
     /// Stopped because the server has a different file now.
     #[serde(default)]
     pub changed: bool,
+    /// Where the finished file went, and whether it could be marked as from the internet.
+    #[serde(default)]
+    pub finished: Option<(PathBuf, bool)>,
     /// `None` until the server has first answered; the fields below mean nothing until then.
     pub name: Option<String>,
     pub temporary: Option<PathBuf>,
@@ -58,15 +61,14 @@ pub fn path(state: &Path, id: u64) -> PathBuf {
     state.join(format!("{id}.json"))
 }
 
+pub fn load(path: &Path) -> Option<Record> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
 /// Every readable record in `state`, oldest first.
 pub fn load_all(state: &Path) -> Vec<(u64, Record)> {
     let mut records: Vec<(u64, Record)> = ids(state)
-        .filter_map(|id| {
-            Some((
-                id,
-                serde_json::from_slice(&std::fs::read(path(state, id)).ok()?).ok()?,
-            ))
-        })
+        .filter_map(|id| Some((id, load(&path(state, id))?)))
         .collect();
     records.sort_by_key(|&(id, _)| id);
     records

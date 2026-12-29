@@ -40,6 +40,12 @@ fn remove(id: u64, engine: State<Engine>) {
     engine.remove(id);
 }
 
+/// Moves a finished file to the Recycle Bin or Trash. False when it is no longer there.
+#[tauri::command]
+async fn trash(id: u64, engine: State<'_, Engine>) -> Result<bool, String> {
+    engine.trash(id).await
+}
+
 #[tauri::command]
 fn start_over(id: u64, engine: State<Engine>) {
     engine.start_over(id);
@@ -144,6 +150,7 @@ fn main() {
             pause,
             resume,
             remove,
+            trash,
             start_over,
             verify,
             check_update,

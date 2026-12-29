@@ -10,6 +10,7 @@ bytes = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 tokio = { version = "1", features = ["rt", "sync", "fs", "io-util", "time", "macros"] }
 percent-encoding = "2"
+trash = "5.4.2"
 sha2 = "0.11"
 sha1 = "0.11"
 md-5 = "0.11"
