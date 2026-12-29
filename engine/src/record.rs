@@ -15,6 +15,9 @@ pub struct Record {
     pub folder: PathBuf,
     pub streams: usize,
     pub paused: bool,
+    /// Stopped because the server has a different file now.
+    #[serde(default)]
+    pub changed: bool,
     /// `None` until the server has first answered; the fields below mean nothing until then.
     pub name: Option<String>,
     pub temporary: Option<PathBuf>,

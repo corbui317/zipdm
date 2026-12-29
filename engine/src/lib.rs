@@ -135,6 +135,7 @@ impl Engine {
             folder,
             streams: self.streams.load(Ordering::Relaxed),
             paused: false,
+            changed: false,
             name: None,
             temporary: None,
             total: None,
@@ -273,7 +274,11 @@ impl Download {
                 match commands.recv().await {
                     Some(Command::Resume) => {
                         counted = Some(Counted::new(&self.running));
-                        self.record.lock().unwrap().paused = false;
+                        {
+                            let mut record = self.record.lock().unwrap();
+                            record.paused = false;
+                            record.changed = false;
+                        }
                         self.save().await;
                     }
                     Some(Command::Remove) if self.removed() => return,
@@ -284,6 +289,7 @@ impl Download {
                                 let mut record = self.record.lock().unwrap();
                                 record.start_over();
                                 record.paused = false;
+                                record.changed = false;
                             }
                             self.save().await;
                         }
@@ -331,7 +337,11 @@ impl Download {
                 }
                 End::Changed => {
                     keep = true;
-                    self.record.lock().unwrap().paused = true;
+                    {
+                        let mut record = self.record.lock().unwrap();
+                        record.paused = true;
+                        record.changed = true;
+                    }
                     self.save().await;
                     drop(counted.take());
                     self.emit(Event::Changed { id });
@@ -551,7 +561,8 @@ impl Download {
                     }
                     let _ = decide.send(0);
                 }
-                // shortcut: a file replaced in this first moment isn't noticed until a resume.
+                // shortcut: a file replaced in this first moment isn't noticed until a resume;
+                // check here too if that happens in practice.
                 Err(_) => {
                     let mut record = self.record.lock().unwrap();
                     record.parts.truncate(1);
@@ -577,6 +588,7 @@ impl Download {
             .enumerate()
             .filter(|(_, part)| part.done < part.end - part.start)
             .map(|(i, part)| (i, part.start + part.done, part.end));
+        // With nothing left to fetch there is nothing to join, so the server isn't asked.
         let Some((i, from, to)) = missing.next() else {
             return Ok(());
         };
@@ -680,7 +692,13 @@ impl Download {
 
     fn announce(&self) {
         self.show();
-        if self.record.lock().unwrap().paused {
+        let (paused, changed) = {
+            let record = self.record.lock().unwrap();
+            (record.paused, record.changed)
+        };
+        if changed {
+            self.emit(Event::Changed { id: self.id });
+        } else if paused {
             self.emit(Event::Paused { id: self.id });
         }
     }
@@ -856,8 +874,11 @@ fn changed(response: &Response, expected: &[Option<Vec<u8>>; 3], total: u64) -> 
             content_range(response).is_some_and(|(_, _, size)| size != total || now != *expected)
         }
         StatusCode::RANGE_NOT_SATISFIABLE => true,
-        // The whole file again, under a new tag or date. An error page with neither doesn't count.
-        StatusCode::OK => now[..2].iter().any(Option::is_some) && now[..2] != expected[..2],
+        // The whole file again, at another size or under a new tag or date.
+        StatusCode::OK => {
+            response.content_length().is_some_and(|size| size != total)
+                || (now[..2].iter().any(Option::is_some) && now[..2] != expected[..2])
+        }
         _ => false,
     }
 }

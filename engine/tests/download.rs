@@ -1113,7 +1113,10 @@ async fn a_changed_file_keeps_the_old_data_until_the_user_starts_over() {
         ("ETag: \"a\"", "ETag: \"a\"", content(500_000)),
         ("ETag: \"a\"", "ETag: \"b\"", content(10)),
     ];
-    for (before, after, new) in cases {
+    // The last one answers a resume with the whole file, at another size.
+    let whole = ("ETag: \"a\"", "ETag: \"a\"", content(500_000));
+    let cases = cases.into_iter().map(|case| (case, true)).chain([(whole, false)]);
+    for ((before, after, new), serves_parts) in cases {
         let reply = tagged(&old, before).parts(Parts::Untagged);
         let server = Server::start(vec![("/a.bin", reply)]).await;
         let folder = Folder::new("start-over-changed");
@@ -1125,11 +1128,20 @@ async fn a_changed_file_keeps_the_old_data_until_the_user_starts_over() {
         until(&mut events, paused).await;
         let partial = folder.0.join("a.bin.zipdm-part");
         let kept = std::fs::read(&partial).unwrap();
-        server.replace("/a.bin", tagged(&new, after).parts(Parts::Untagged));
+        let mut reply = tagged(&new, after);
+        if serves_parts {
+            reply = reply.parts(Parts::Untagged);
+        }
+        server.replace("/a.bin", reply);
 
         engine.resume(id);
         until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
         assert_eq!(std::fs::read(&partial).unwrap(), kept, "{after}");
+        // Still asking after zipdm is reopened.
+        quit(engine, events).await;
+        let (engine, mut events) = folder.engine();
+        engine.restore();
+        until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
 
         engine.start_over(id);
         let seen = until(&mut events, finished).await;
@@ -1151,6 +1163,10 @@ async fn a_changed_file_can_be_cancelled() {
     until(&mut events, paused).await;
     engine.resume(id);
     until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+    // Trying again is safe: it asks the server again and deletes nothing.
+    engine.resume(id);
+    until(&mut events, |e| matches!(e, Event::Changed { .. })).await;
+    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
 
     engine.remove(id);
     until(&mut events, |e| matches!(e, Event::Removed { .. })).await;
@@ -1161,7 +1177,11 @@ async fn a_changed_file_can_be_cancelled() {
 /// With no tag or date there is nothing to compare, so it never continues: it starts from the beginning.
 #[tokio::test]
 async fn a_changed_file_with_no_identifier_is_fetched_whole() {
-    let server = Server::start(vec![("/a.bin", Reply::ok(content(200_000)).slowly())]).await;
+    let server = Server::start(vec![(
+        "/a.bin",
+        Reply::ok(content(200_000)).parts(Parts::Untagged).slowly(),
+    )])
+    .await;
     let folder = Folder::new("unidentified");
     let (engine, mut events) = folder.engine();
     let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
@@ -1169,7 +1189,7 @@ async fn a_changed_file_with_no_identifier_is_fetched_whole() {
     engine.pause(id);
     until(&mut events, paused).await;
     let new: Vec<u8> = content(200_000).iter().map(|b| !b).collect();
-    server.replace("/a.bin", Reply::ok(new.clone()));
+    server.replace("/a.bin", Reply::ok(new.clone()).parts(Parts::Untagged));
 
     engine.resume(id);
     let seen = until(&mut events, finished).await;

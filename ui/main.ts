@@ -30,6 +30,8 @@ type Row = {
   // Pause while running, Resume while stopped, Start over once the file has changed.
   toggle: HTMLButtonElement;
   remove: HTMLButtonElement;
+  // Shown once the file has changed. Asks the server again and deletes nothing.
+  retry: HTMLButtonElement;
   resumable: boolean;
   stopped: boolean;
   changed: boolean;
@@ -55,6 +57,7 @@ function row(id: number) {
       status: document.createElement("div"),
       toggle: button("Pause"),
       remove: button("Remove"),
+      retry: button("Try again"),
       resumable: false,
       stopped: false,
       changed: false,
@@ -68,7 +71,7 @@ function row(id: number) {
         made.status.textContent = made.changed ? "Starting over…" : "Resuming…";
         if (made.changed) {
           made.progress = "";
-          made.bar.value = 0;
+          made.bar.removeAttribute("value");
         }
         setStopped(made, false);
       }
@@ -78,8 +81,15 @@ function row(id: number) {
         void __TAURI__.core.invoke("remove", { id });
       }
     });
+    made.retry.hidden = true;
+    made.retry.addEventListener("click", () => {
+      void __TAURI__.core.invoke("resume", { id });
+      made.status.className = "";
+      made.status.textContent = "Resuming…";
+      setStopped(made, false);
+    });
     made.status.textContent = "Starting…";
-    made.item.append(made.name, made.bar, made.status, made.toggle, made.remove);
+    made.item.append(made.name, made.bar, made.status, made.toggle, made.retry, made.remove);
     list.prepend(made.item);
     rows.set(id, made);
     found = made;
@@ -91,6 +101,7 @@ function row(id: number) {
 function setStopped(row: Row, stopped: boolean) {
   row.stopped = stopped;
   row.changed = false;
+  row.retry.hidden = true;
   row.remove.textContent = "Remove";
   row.toggle.textContent = stopped ? "Resume" : "Pause";
   row.toggle.hidden = !stopped && !row.resumable;
@@ -191,15 +202,18 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     current.changed = true;
     current.toggle.textContent = "Start over";
     current.remove.textContent = "Cancel";
+    current.retry.hidden = false;
+    current.retry.setAttribute("aria-label", `Try again ${name.textContent}`);
     current.toggle.setAttribute("aria-label", `Start over ${name.textContent}`);
     current.remove.setAttribute("aria-label", `Cancel ${name.textContent}`);
     status.className = "failed";
     status.textContent =
-      "Stopped: the file on the server has changed. Start over to download the new file, or cancel. Both delete what has downloaded.";
+      "Stopped: the file on the server has changed. Start over to download the new file, or cancel; both delete what has downloaded. Try again checks the server once more.";
     announce.textContent = `${name.textContent}: ${status.textContent}`;
   } else if (payload.type === "finished") {
     bar.max = bar.value = 1;
     current.toggle.remove();
+    current.retry.remove();
     current.remove.remove();
     status.textContent = `Saved to ${payload.path}`;
     if (!payload.marked) {
@@ -213,6 +227,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     } else {
       bar.remove();
       current.toggle.remove();
+      current.retry.remove();
       current.remove.remove();
     }
     status.className = "failed";
