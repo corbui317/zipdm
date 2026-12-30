@@ -52,7 +52,7 @@ cargo test --workspace       # everything; run `npm run build:ui` first
 npm run test:ui              # interface logic (selection, file types); run `npm run build:ui` first
 ```
 
-Engine tests use the engine's public interface against a local server (`engine/tests/server`) that can be told to misbehave. They never use the internet. GitHub builds and tests every push on Windows and macOS.
+Engine tests use the engine's public interface against a local server (`engine/tests/server`) that can be told to misbehave. One test runs several downloads through random kills, quits and network cuts at once; `ZIPDM_STRESS_RUNS=60` repeats it, and `ZIPDM_STRESS_SEED` repeats a failing run's choices. How speed is compared with Chrome, and the results, are in [docs/speed.md](docs/speed.md). GitHub builds and tests every push on Windows and macOS.
 
 ## Icons
 

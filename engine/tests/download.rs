@@ -2394,3 +2394,159 @@ async fn a_folder_relative_to_a_drive_is_refused() {
     rules[0].folder = "C:Music".into();
     assert!(engine.set_sorting(rules).is_err());
 }
+
+/// Runs the engine on several links in another process until all have finished, adding any not yet listed.
+/// With `STRESS_QUIT_MS` it closes the engine after that long instead, as quitting the app does.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by the stress test"]
+async fn stress_process() {
+    let (Ok(urls), Ok(folder)) = (std::env::var("STRESS_URLS"), std::env::var("CRASH_FOLDER")) else {
+        return;
+    };
+    let folder = Folder(PathBuf::from(folder));
+    let (engine, mut events) = folder.engine();
+    engine.restore();
+    let urls: Vec<String> = urls.split(' ').map(str::to_string).collect();
+    let listed = engine.listed(urls.clone());
+    for url in urls.iter().filter(|url| !listed.contains(url)) {
+        engine.add(url, folder.0.clone()).unwrap();
+    }
+    let quit_after = std::env::var("STRESS_QUIT_MS").ok().map(|ms| ms.parse().unwrap());
+    let all_finished = async {
+        let mut done = std::collections::HashSet::new();
+        while done.len() < urls.len() {
+            match events.recv().await.expect("engine stopped") {
+                Event::Finished { id, .. } => done.insert(id),
+                Event::Failed { id, message, .. } => panic!("download {id} failed: {message}"),
+                _ => continue,
+            };
+        }
+    };
+    // The parent owns the folder.
+    std::mem::forget(folder);
+    tokio::select! {
+        () = all_finished => {}
+        () = tokio::time::sleep(Duration::from_millis(quit_after.unwrap_or(u64::MAX / 2))) => {
+            engine.close().await;
+            std::process::exit(QUIT);
+        }
+    }
+}
+
+const QUIT: i32 = 3;
+
+/// xorshift, so a failing run can be repeated from its seed.
+fn roll(state: &mut u64, below: u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state % below
+}
+
+/// Several downloads through kills, quits, restarts and network cuts, together, at random.
+/// `ZIPDM_STRESS_RUNS` repeats it; `ZIPDM_STRESS_SEED` repeats one run's choices (not its timing).
+#[tokio::test(flavor = "multi_thread")]
+async fn kills_quits_and_network_cuts_together_never_corrupt_a_file() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let first = number("ZIPDM_STRESS_SEED").unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    });
+    for run in 0..number("ZIPDM_STRESS_RUNS").unwrap_or(1) {
+        stress(first.wrapping_add(run)).await;
+    }
+}
+
+async fn stress(seed: u64) {
+    println!("ZIPDM_STRESS_SEED={seed}");
+    let mut random = seed | 1;
+    let files = [
+        ("a.bin", 1_500_000, Parts::Honest),
+        ("b.bin", 1_100_007, Parts::Honest),
+        ("c.bin", 700_001, Parts::Honest),
+        ("d.bin", 120_000, Parts::Untagged),
+        ("e.bin", 90_000, Parts::Ignored),
+    ];
+    // Each file differs, so data landing in the wrong one shows up.
+    let body = |i: usize, size: usize| content(size + i).split_off(i);
+    let routes: Vec<(String, Reply)> = files
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, size, parts))| {
+            let reply = Reply::ok(body(i, size)).parts(parts).very_slowly();
+            (format!("/{name}"), reply)
+        })
+        .collect();
+    let server = Server::start(routes.iter().map(|(p, r)| (p.as_str(), r.clone())).collect()).await;
+    let urls: Vec<String> = routes.iter().map(|(path, _)| server.url(path)).collect();
+    let folder = Folder::new(&format!("stress-{seed}"));
+
+    let (mut kills, mut quits, mut cuts) = (0, 0, 0);
+    let mut network_back = None;
+    'restarts: for start in 0.. {
+        assert!(start < 100, "seed {seed}: never finished");
+        // After enough trouble, the last start is left alone to finish.
+        let calm = kills + quits >= 12;
+        if calm {
+            server.come_back();
+            network_back = None;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["stress_process", "--exact", "--ignored", "--nocapture"])
+            .env("STRESS_URLS", urls.join(" "))
+            .env("CRASH_FOLDER", &folder.0)
+            .stdout(std::process::Stdio::null());
+        if !calm && roll(&mut random, 4) == 0 {
+            command.env("STRESS_QUIT_MS", (200 + roll(&mut random, 2_000)).to_string());
+        }
+        let mut child = command.spawn().unwrap();
+        let started = std::time::Instant::now();
+        let mut trouble = started + Duration::from_millis(300 + roll(&mut random, 1_500));
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                if status.code() == Some(QUIT) {
+                    quits += 1;
+                    continue 'restarts;
+                }
+                assert!(status.success(), "seed {seed}: {status}");
+                break 'restarts;
+            }
+            let now = std::time::Instant::now();
+            if network_back.is_some_and(|at| now >= at) {
+                server.come_back();
+                network_back = None;
+            }
+            if calm {
+                if started.elapsed() >= Duration::from_secs(120) {
+                    let _ = child.kill();
+                    panic!("seed {seed}: stuck after {kills} kills, {quits} quits, {cuts} cuts");
+                }
+            } else if now >= trouble {
+                trouble = now + Duration::from_millis(100 + roll(&mut random, 1_500));
+                // A network cut can outlast the process, so some restarts happen offline.
+                if roll(&mut random, 2) == 0 {
+                    server.go_down();
+                    network_back = Some(now + Duration::from_millis(100 + roll(&mut random, 2_000)));
+                    cuts += 1;
+                } else {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    kills += 1;
+                    continue 'restarts;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    println!("{kills} kills, {quits} quits, {cuts} network cuts");
+    let names: Vec<&str> = files.iter().map(|f| f.0).collect();
+    assert_eq!(folder.names(), names, "seed {seed}");
+    for (i, &(name, size, _)) in files.iter().enumerate() {
+        let same = std::fs::read(folder.0.join(name)).unwrap() == body(i, size);
+        assert!(same, "seed {seed}: {name} differs from the original");
+    }
+}
