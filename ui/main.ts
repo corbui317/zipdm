@@ -9,6 +9,7 @@ type Download = { id: number } & (
   | { type: "retrying"; message: string }
   | { type: "removed" }
   | { type: "changed" }
+  | { type: "expired" }
   | { type: "failed"; message: string; resumable: boolean }
 );
 
@@ -74,6 +75,8 @@ type Row = {
   left: HTMLElement;
   added: HTMLElement;
   status: Status;
+  // Needs attention because the link is dead, so starting over would only lose what it has.
+  expired: boolean;
   // Not finished yet, so it can be resumed or has a partial file to delete.
   unfinished: boolean;
   // Null until the server has answered.
@@ -114,6 +117,7 @@ function row(id: number) {
       left: cells[5],
       added: cells[6],
       status: "Downloading",
+      expired: false,
       unfinished: true,
       resumable: null,
       downloaded: 0,
@@ -262,7 +266,9 @@ const names = (list: [number, Row][]) =>
 const isRunning = ([, row]: [number, Row]) => row.status === "Downloading" || row.status === "Retrying";
 const canStop = (entry: [number, Row]) => isRunning(entry) || entry[1].status === "Queued";
 const canResume = (entry: [number, Row]) => entry[1].unfinished && !isRunning(entry);
-const canStartOver = ([, row]: [number, Row]) => row.status === "Needs attention";
+const needsAttention = ([, row]: [number, Row]) => row.status === "Needs attention";
+const canStartOver = (entry: [number, Row]) => needsAttention(entry) && !entry[1].expired;
+const canRelink = () => selected().length === 1 && selected().some(needsAttention);
 
 const losesProgress = ([, row]: [number, Row]) => !row.resumable && row.downloaded > 0;
 
@@ -322,6 +328,34 @@ function startOver() {
     setStatus(row, "Downloading");
   }
 }
+
+const relink = document.querySelector<HTMLDialogElement>("#relink")!;
+const freshLink = relink.querySelector("input")!;
+// The download the new link is for.
+let relinking: number | undefined;
+
+function openNewLink() {
+  if (!canRelink() || relink.open) return;
+  const [id, row] = selected()[0];
+  relinking = id;
+  relink.querySelector("p")!.textContent = `For ${row.name.textContent}`;
+  freshLink.value = "";
+  relink.returnValue = "";
+  relink.showModal();
+}
+
+// Not a submit button, so that Enter means Continue.
+relink.querySelector('button[type="button"]')!.addEventListener("click", () => relink.close());
+
+relink.addEventListener("close", async () => {
+  if (relink.returnValue !== "ok") return;
+  error.textContent = "";
+  try {
+    await __TAURI__.core.invoke("set_link", { id: relinking, link: freshLink.value });
+  } catch (refused) {
+    error.textContent = String(refused);
+  }
+});
 
 const panel = document.querySelector<HTMLDialogElement>("#panel")!;
 const facts = Array.from(panel.querySelectorAll("dd"));
@@ -521,7 +555,7 @@ function appendLinks(links: string[]) {
 }
 
 async function openAdd(copied?: string[]) {
-  if (adder.open || dialog.open || panel.open || speed.open) return;
+  if (adder.open || dialog.open || panel.open || speed.open || relink.open) return;
   linkBox.value = status.textContent = "";
   readLinks();
   folderText.textContent = folder = "";
@@ -650,6 +684,7 @@ const actions = {
   "stop-queue": { label: "Stop queue", can: () => !queueStopped, run: stopQueue },
   "speed-limit": { label: "Speed limit", can: () => true, run: openSpeedLimit },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
+  "new-link": { label: "New link", can: canRelink, run: openNewLink },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
   details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
   "clear-finished": { label: "Clear finished", can: () => [...rows].some(isFinished), run: clearFinished },
@@ -823,9 +858,16 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     current.lastError = payload.message;
     setStatus(current, "Retrying");
   } else if (payload.type === "changed") {
-    const why = "the file on the server has changed";
+    const why = "the link now gives a different file";
+    current.expired = false;
     current.lastError = why;
-    setStatus(current, "Needs attention", `${why}. Start over or Delete, which both remove what has downloaded. Resume checks again.`);
+    setStatus(current, "Needs attention", `${why}. Start over or Delete, which both remove what has downloaded. Resume checks again, or give a New link.`);
+    announce(`${name.textContent}: needs attention, ${why}`);
+  } else if (payload.type === "expired") {
+    if (!current.resumable) lose(current);
+    const why = "the link has expired or was refused";
+    current.expired = true;
+    setStatus(current, "Needs attention", `${why}. Give it a New link to carry on. Resume tries this one again.`);
     announce(`${name.textContent}: needs attention, ${why}`);
   } else if (payload.type === "finished") {
     current.unfinished = false;
@@ -859,7 +901,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
 await __TAURI__.event.listen<number[]>("reveal", ({ payload }) => {
   const found = payload.flatMap((id) => rows.get(id)?.tr ?? []);
   // A question on screen is about the rows already selected.
-  if (!found.length || dialog.open || adder.open || speed.open) return;
+  if (!found.length || dialog.open || adder.open || speed.open || relink.open) return;
   if (panel.open) panel.close();
   anchor = found[0];
   for (const tr of allRows()) tr.setAttribute("aria-selected", String(found.includes(tr)));
@@ -901,7 +943,7 @@ const watching = document.querySelector<HTMLInputElement>("#watch")!;
 await __TAURI__.event.listen<string>("copied", async ({ payload }) => {
   const links = linksIn(payload);
   // Copying from the details panel, or while a question is up, isn't asking to add.
-  if (dialog.open || panel.open || speed.open || adding) return;
+  if (dialog.open || panel.open || speed.open || relink.open || adding) return;
   const there = adder.open ? linksIn(linkBox.value) : [];
   const fresh = links.filter((link) => !there.includes(link));
   // Only come forward for something to show.

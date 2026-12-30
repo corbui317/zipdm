@@ -176,6 +176,11 @@ fn start_over(id: u64, engine: State<Engine>) {
     engine.start_over(id);
 }
 
+#[tauri::command]
+fn set_link(id: u64, link: String, engine: State<Engine>) -> Result<(), String> {
+    engine.set_link(id, &link)
+}
+
 // By id, so only a file zipdm itself downloaded can be opened.
 #[tauri::command]
 async fn open_file(id: u64, engine: State<'_, Engine>) -> Result<(), String> {
@@ -314,6 +319,7 @@ fn main() {
             remove,
             trash,
             start_over,
+            set_link,
             queue,
             start_queue,
             stop_queue,

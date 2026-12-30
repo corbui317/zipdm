@@ -417,10 +417,110 @@ async fn a_download_that_has_retried_is_never_thrown_away() {
         other => panic!("expected Started, got {other:?}"),
     }
 
-    until(&mut events, |e| {
-        matches!(e, Event::Failed { resumable: true, .. })
-    })
-    .await;
+    until(&mut events, expired).await;
+}
+
+fn expired(event: &Event) -> bool {
+    matches!(event, Event::Expired { .. })
+}
+
+fn changed(event: &Event) -> bool {
+    matches!(event, Event::Changed { .. })
+}
+
+fn refusal(status: &'static str) -> Reply {
+    Reply::status(status, Vec::new())
+}
+
+/// Part way through, paused, and then `/a.bin` is refused.
+async fn expired_part_way(
+    folder: &Folder,
+    body: &[u8],
+    status: &'static str,
+) -> (Server, Engine, UnboundedReceiver<Event>, u64) {
+    let reply = Reply::ok(body.to_vec()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    server.replace("/a.bin", refusal(status));
+    engine.resume(id);
+    until(&mut events, expired).await;
+    (server, engine, events, id)
+}
+
+#[tokio::test]
+async fn an_expired_link_stops_and_a_fresh_one_continues_from_where_it_was() {
+    let body = content(400_000);
+    for status in ["401 Unauthorized", "403 Forbidden", "404 Not Found", "410 Gone"] {
+        let folder = Folder::new("expired");
+        let (server, engine, events, id) = expired_part_way(&folder, &body, status).await;
+        assert_eq!(engine.running(), 0);
+        let kept = std::fs::metadata(folder.0.join("a.bin.zipdm-part"))
+            .unwrap()
+            .len();
+        // Starting over would only lose what is kept, as the link is dead.
+        engine.start_over(id);
+        // Still asking after zipdm is reopened.
+        quit(engine, events).await;
+        let (engine, mut events) = folder.engine();
+        engine.restore();
+        until(&mut events, expired).await;
+        assert_eq!(
+            std::fs::metadata(folder.0.join("a.bin.zipdm-part"))
+                .unwrap()
+                .len(),
+            kept
+        );
+
+        server.replace("/b.bin", Reply::ok(body.clone()).parts(Parts::Honest));
+        let before = server.ranges().len();
+        engine.set_link(id, &server.url("/b.bin")).unwrap();
+        let seen = until(&mut events, finished).await;
+
+        assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body, "{status}");
+        let first = server.ranges()[before].clone();
+        assert!(!first.starts_with("bytes=0-"), "{status}: {first}");
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_link_to_a_different_file_is_refused_until_start_over() {
+    let body = content(400_000);
+    let other = content(500_000);
+    let folder = Folder::new("expired-other");
+    let (server, engine, mut events, id) = expired_part_way(&folder, &body, "403 Forbidden").await;
+    let partial = folder.0.join("a.bin.zipdm-part");
+    let kept = std::fs::read(&partial).unwrap();
+    server.replace("/b.bin", Reply::ok(other.clone()).parts(Parts::Honest));
+
+    engine.set_link(id, &server.url("/b.bin")).unwrap();
+    until(&mut events, changed).await;
+    assert_eq!(std::fs::read(&partial).unwrap(), kept);
+
+    engine.start_over(id);
+    let seen = until(&mut events, finished).await;
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), other);
+}
+
+#[tokio::test]
+async fn a_fresh_link_that_is_dead_too_keeps_the_data_and_asks_again() {
+    let body = content(400_000);
+    let folder = Folder::new("expired-twice");
+    let (server, engine, mut events, id) = expired_part_way(&folder, &body, "403 Forbidden").await;
+    assert!(engine.set_link(id, "ftp://nope").is_err());
+
+    engine.set_link(id, &server.url("/gone.bin")).unwrap();
+    until(&mut events, expired).await;
+    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+
+    server.replace("/b.bin", Reply::ok(body.clone()).parts(Parts::Honest));
+    engine.set_link(id, &server.url("/b.bin")).unwrap();
+    let seen = until(&mut events, finished).await;
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
 }
 
 #[tokio::test]
