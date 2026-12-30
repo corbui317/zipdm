@@ -271,6 +271,7 @@ impl Engine {
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
             expired: false,
+            unchecked: false,
             error: None,
             finished: None,
             name: None,
@@ -566,6 +567,8 @@ impl Download {
                         {
                             let mut record = self.record.lock().unwrap();
                             record.link = link;
+                            // Saved, so a stop or a restart before the server answers can't skip the check.
+                            record.unchecked = true;
                             record.error = None;
                             record.paused = false;
                             record.changed = false;
@@ -989,7 +992,10 @@ impl Download {
         {
             let mut record = self.record.lock().unwrap();
             let resized = record.total.is_some() && record.total != total;
-            if check && record.name.is_some() && (resized || record.version != version(&response)) {
+            if (check || record.unchecked)
+                && record.name.is_some()
+                && (resized || record.version != version(&response))
+            {
                 return Err(Error::Changed);
             }
             record.start_over();

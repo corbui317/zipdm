@@ -428,10 +428,6 @@ fn changed(event: &Event) -> bool {
     matches!(event, Event::Changed { .. })
 }
 
-fn refusal(status: &'static str) -> Reply {
-    Reply::status(status, Vec::new())
-}
-
 /// Part way through, paused, and then `/a.bin` is refused.
 async fn expired_part_way(
     folder: &Folder,
@@ -446,7 +442,7 @@ async fn expired_part_way(
     progress_past(&mut events, 100_000).await;
     engine.pause(id);
     until(&mut events, paused).await;
-    server.replace("/a.bin", refusal(status));
+    server.replace("/a.bin", Reply::status(status, Vec::new()));
     engine.resume(id);
     until(&mut events, expired).await;
     (server, engine, events, id)
@@ -504,6 +500,26 @@ async fn a_fresh_link_to_a_different_file_is_refused_until_start_over() {
     engine.start_over(id);
     let seen = until(&mut events, finished).await;
     assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), other);
+}
+
+/// Nothing is kept that could be joined, but it still mustn't take another file without asking.
+#[tokio::test]
+async fn a_stop_before_a_fresh_link_answers_doesnt_skip_the_check() {
+    let folder = Folder::new("expired-stopped");
+    let reply = Reply::ok(content(400_000)).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    server.replace("/b.bin", Reply::ok(content(500_000)).slowly());
+
+    engine.set_link(id, &server.url("/b.bin")).unwrap();
+    engine.pause(id);
+    until(&mut events, paused).await;
+    engine.resume(id);
+    until(&mut events, changed).await;
 }
 
 #[tokio::test]

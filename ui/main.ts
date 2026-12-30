@@ -268,7 +268,10 @@ const canStop = (entry: [number, Row]) => isRunning(entry) || entry[1].status ==
 const canResume = (entry: [number, Row]) => entry[1].unfinished && !isRunning(entry);
 const needsAttention = ([, row]: [number, Row]) => row.status === "Needs attention";
 const canStartOver = (entry: [number, Row]) => needsAttention(entry) && !entry[1].expired;
-const canRelink = () => selected().length === 1 && selected().some(needsAttention);
+// Any stopped one, so that a bad link can be replaced without losing what has downloaded.
+const takesLink = (entry: [number, Row]) =>
+  entry[1].unfinished && (needsAttention(entry) || entry[1].status === "Stopped" || entry[1].status === "Failed");
+const canRelink = () => selected().length === 1 && selected().some(takesLink);
 
 const losesProgress = ([, row]: [number, Row]) => !row.resumable && row.downloaded > 0;
 
@@ -867,6 +870,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     if (!current.resumable) lose(current);
     const why = "the link has expired or was refused";
     current.expired = true;
+    current.lastError = why;
     setStatus(current, "Needs attention", `${why}. Give it a New link to carry on. Resume tries this one again.`);
     announce(`${name.textContent}: needs attention, ${why}`);
   } else if (payload.type === "finished") {

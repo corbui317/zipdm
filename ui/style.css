@@ -5,7 +5,7 @@ label { display: flex; align-items: center; gap: 4px; }
 #streams, #limit { flex: none; width: 4em; }
 input[type="checkbox"] { flex: none; }
 dialog label { margin-bottom: 12px; }
-#speed h2 { margin-top: 0; font-size: 1.2em; }
+#speed h2, #relink h2 { margin-top: 0; font-size: 1.2em; }
 #speed-kb { flex: none; width: 8em; }
 label[hidden] { display: none; }
 input { flex: 1; min-width: 0; font: inherit; padding: 6px 8px; }
