@@ -1,7 +1,7 @@
 // Run after `npm run build:ui`.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pick } from "./dist/select.js";
+import { move, pick, step } from "./dist/select.js";
 
 const order = ["a", "b", "c", "d"];
 const after = (selected, anchor, target, shift, toggle) =>
@@ -15,4 +15,18 @@ test("click, toggle and range selection", () => {
   assert.equal(after("d", "d", "b", true, false), "bcd");
   // The row Shift extended from was deleted.
   assert.equal(after("", "gone", "c", true, false), "c");
+});
+
+test("selected rows step up or down, stopping at the ends", () => {
+  const rows = ["a", "b", "c", "d"];
+  assert.deepEqual(step(rows, new Set(["c", "d"]), -1), ["a", "c", "d", "b"]);
+  assert.deepEqual(step(rows, new Set(["a", "c"]), -1), ["a", "c", "b", "d"]);
+  assert.deepEqual(step(rows, new Set(["b", "d"]), 1), ["a", "c", "b", "d"]);
+});
+
+test("dragged rows land together before or after the one dropped on", () => {
+  const rows = ["a", "b", "c", "d"];
+  assert.deepEqual(move(rows, new Set(["a", "c"]), "d", true), ["b", "d", "a", "c"]);
+  assert.deepEqual(move(rows, new Set(["d"]), "a", false), ["d", "a", "b", "c"]);
+  assert.deepEqual(move(rows, new Set(["b"]), "b", true), rows);
 });

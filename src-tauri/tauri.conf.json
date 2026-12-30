@@ -10,7 +10,7 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [{ "title": "zipdm", "width": 960, "height": 560 }],
+    "windows": [{ "title": "zipdm", "width": 960, "height": 560, "dragDropEnabled": false }],
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"
     }

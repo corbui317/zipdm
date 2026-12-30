@@ -152,7 +152,10 @@ impl Engine {
             client,
             events,
             next_id: AtomicU64::new(record::ids(&state).max().unwrap_or(0) + 1),
-            queue: Arc::new(Queue::load(state.join("queue.settings"))),
+            queue: Arc::new(Queue::load(
+                state.join("queue.settings"),
+                &record::ids(&state).collect(),
+            )),
             throttle: Arc::new(Throttle::load(state.join("speed.settings"))),
             state,
             streams: AtomicUsize::new(8),
@@ -178,6 +181,16 @@ impl Engine {
         self.queue
             .set(|settings| settings.limit = limit.clamp(1, 32))
             .map_err(save_error)
+    }
+
+    /// The ids [`Engine::reorder`] was last given. Downloads not among them come after, oldest first.
+    pub fn order(&self) -> Vec<u64> {
+        self.queue.order()
+    }
+
+    /// Sets which downloads the queue starts first. Ones already running carry on.
+    pub fn reorder(&self, ids: Vec<u64>) -> Result<(), String> {
+        self.queue.reorder(ids).map_err(save_error)
     }
 
     /// Lets the queue start downloads again. Ones the user stopped stay stopped.
@@ -309,7 +322,8 @@ impl Engine {
             }
         }
         // The ones that were running take their places before any that were waiting.
-        records.sort_by_key(|(_, record)| !record.running);
+        // The rest join in queue order, so a free place never goes to one further back.
+        records.sort_by_key(|(id, record)| (!record.running, self.queue.place(*id)));
         for (id, record) in records {
             self.spawn(id, record, true);
         }

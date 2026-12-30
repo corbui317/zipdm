@@ -1727,6 +1727,69 @@ async fn only_so_many_run_at_once_and_the_next_starts_in_turn() {
 }
 
 #[tokio::test]
+async fn a_reordered_queue_starts_in_that_order_and_keeps_it_across_a_restart() {
+    let server = Server::start(slow_files()).await;
+    let folder = Folder::new("queue-order");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    engine.set_limit(1).unwrap();
+    let first = engine.add(&server.url("/a"), folder.0.clone()).unwrap();
+    let second = engine.add(&server.url("/b"), folder.0.clone()).unwrap();
+    let third = engine.add(&server.url("/c"), folder.0.clone()).unwrap();
+    until(&mut events, |e| matches!(e, Event::Progress { id: 1, .. })).await;
+
+    // The third goes above even the running one, which carries on.
+    engine.reorder(vec![third, first, second]).unwrap();
+    assert_eq!(engine.running(), 1);
+    finish_of(&mut events, first).await;
+    finish_of(&mut events, third).await;
+
+    engine.stop_queue().unwrap();
+    let fourth = engine.add(&server.url("/d"), folder.0.clone()).unwrap();
+    engine.reorder(vec![third, first, fourth, second]).unwrap();
+    quit(engine, events).await;
+
+    let (engine, mut events) = folder.engine();
+    assert_eq!(engine.order(), [third, first, fourth, second]);
+    engine.restore();
+    engine.start_queue().unwrap();
+    let mut done = Vec::new();
+    while done.len() < 2 {
+        if let Event::Finished {
+            id, earlier: false, ..
+        } = next(&mut events).await
+        {
+            done.push(id);
+        }
+    }
+    assert_eq!(done, [fourth, second]);
+}
+
+#[tokio::test]
+async fn a_removed_downloads_place_in_the_order_isnt_passed_to_a_new_one() {
+    let folder = Folder::new("queue-order-reuse");
+    let (engine, events) = folder.engine();
+    engine.stop_queue().unwrap();
+    let kept = engine.add("http://127.0.0.1:1/a", folder.0.clone()).unwrap();
+    let removed = engine.add("http://127.0.0.1:1/b", folder.0.clone()).unwrap();
+    engine.reorder(vec![removed, kept]).unwrap();
+    engine.remove(removed);
+    until_gone(&folder, removed).await;
+    quit(engine, events).await;
+
+    // Its number is free again.
+    let (engine, _events) = folder.engine();
+    assert_eq!(engine.order(), [kept]);
+}
+
+async fn until_gone(folder: &Folder, id: u64) {
+    let record = folder.state().join(format!("{id}.json"));
+    while record.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
 async fn a_failed_or_stopped_download_gives_its_place_to_the_next() {
     let server = Server::start(slow_files()).await;
     let folder = Folder::new("queue-next");

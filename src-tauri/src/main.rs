@@ -139,6 +139,17 @@ fn queue(engine: State<Engine>) -> (bool, usize) {
     engine.queue()
 }
 
+/// The ids in the order the user put them.
+#[tauri::command]
+fn order(engine: State<Engine>) -> Vec<u64> {
+    engine.order()
+}
+
+#[tauri::command]
+fn reorder(ids: Vec<u64>, engine: State<Engine>) -> Result<(), String> {
+    engine.reorder(ids)
+}
+
 #[tauri::command]
 fn start_queue(engine: State<Engine>) -> Result<(), String> {
     engine.start_queue()
@@ -315,6 +326,8 @@ fn main() {
             trash,
             start_over,
             queue,
+            order,
+            reorder,
             start_queue,
             stop_queue,
             set_limit,

@@ -23,6 +23,8 @@ tbody tr { -webkit-user-select: none; user-select: none; cursor: default; }
 /* Paths and error messages stay copyable. */
 .extra, td:nth-child(4) { -webkit-user-select: text; user-select: text; }
 tbody tr[aria-selected="true"] { background: #3b82f640; }
+.drop-before td { box-shadow: inset 0 2px #3b82f6; }
+.drop-after td { box-shadow: inset 0 -2px #3b82f6; }
 td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 8em; width: 100%; }
 #panel { box-sizing: border-box; width: 32em; max-width: calc(100% - 2em); }
 #panel h2, #panel dd { overflow-wrap: anywhere; }

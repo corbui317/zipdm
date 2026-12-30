@@ -27,7 +27,7 @@ type NativeMenu = {
   popup(at: object): Promise<void>;
 };
 
-import { pick as picked } from "./select.js";
+import { move, pick as picked, step } from "./select.js";
 import { kindOf, type Kind } from "./filetype.js";
 import { linksIn } from "./links.js";
 
@@ -93,6 +93,15 @@ function date(seconds: number) {
   return seconds ? new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) : "";
 }
 
+// The ids in the order the user put them. The top of the table downloads first.
+let order: number[] = [];
+
+// Downloads that haven't been moved come after those that have, oldest first.
+function place(id: number) {
+  const at = order.indexOf(id);
+  return at < 0 ? order.length + id : at;
+}
+
 // Events can arrive before `add` returns, so either side may create the row.
 function row(id: number) {
   let found = rows.get(id);
@@ -131,9 +140,9 @@ function row(id: number) {
     made.added.textContent = date(Date.now() / 1000);
     tr.tabIndex = -1;
     tr.setAttribute("aria-selected", "false");
-    // Newest on top, though saved downloads report back in any order.
+    // In queue order, though saved downloads report back in any order.
     tr.dataset.id = String(id);
-    table.insertBefore(tr, allRows().find((other) => Number(other.dataset.id) < id) ?? null);
+    table.insertBefore(tr, allRows().find((other) => place(Number(other.dataset.id)) > place(id)) ?? null);
     rows.set(id, made);
     setName(made, "");
     setStatus(made, "Downloading");
@@ -233,6 +242,85 @@ table.addEventListener("keydown", (event) => {
   }
   event.preventDefault();
 });
+
+function arrange(next: HTMLTableRowElement[]) {
+  if (next.every((tr, i) => tr === allRows()[i])) return;
+  // Moving a row takes focus from it.
+  const focused = document.activeElement as HTMLElement;
+  table.append(...next);
+  focused.focus();
+  order = next.map((tr) => Number(tr.dataset.id));
+  error.textContent = "";
+  __TAURI__.core.invoke("reorder", { ids: order }).catch((refused) => (error.textContent = String(refused)));
+  refresh();
+}
+
+const stepped = (by: -1 | 1) => step(allRows(), new Set(allRows().filter(isSelected)), by);
+const canMove = (by: -1 | 1) => stepped(by).some((tr, i) => tr !== allRows()[i]);
+
+function moveSelected(by: -1 | 1) {
+  const chosen = selected();
+  arrange(stepped(by));
+  chosen[0]?.[1].tr.scrollIntoView({ block: "nearest" });
+  announce(`${names(chosen)} moved ${by < 0 ? "up" : "down"}`);
+}
+
+// The rows being dragged.
+let dragged: Set<HTMLTableRowElement> | undefined;
+let marked: Element | undefined;
+
+function mark(tr?: Element, after = false) {
+  marked?.classList.remove("drop-before", "drop-after");
+  marked = tr;
+  tr?.classList.add(after ? "drop-after" : "drop-before");
+}
+
+// Paths and error messages are dragged over to select them, so a row isn't picked up by them.
+table.addEventListener("mousedown", (event) => {
+  const tr = rowOf(event);
+  if (tr) tr.draggable = !(event.target as Element).closest(".extra, td:nth-child(4)");
+});
+
+table.addEventListener("dragstart", (event) => {
+  // Not dragged text, whose target is inside a row.
+  if (!(event.target instanceof HTMLTableRowElement)) return;
+  if (!isSelected(event.target)) pick(event.target, false, false);
+  dragged = new Set(allRows().filter(isSelected));
+  event.dataTransfer!.effectAllowed = "move";
+  event.dataTransfer!.setData("text/plain", "");
+});
+
+const below = (tr: Element, y: number) => y > tr.getBoundingClientRect().top + tr.getBoundingClientRect().height / 2;
+
+table.addEventListener("dragover", (event) => {
+  const tr = rowOf(event);
+  if (!dragged || !tr) return;
+  event.preventDefault();
+  mark(tr, below(tr, event.clientY));
+});
+
+table.addEventListener("drop", (event) => {
+  const tr = rowOf(event);
+  if (!dragged || !tr) return;
+  event.preventDefault();
+  arrange(move(allRows(), dragged, tr, below(tr, event.clientY)));
+});
+
+table.addEventListener("dragend", () => {
+  dragged = undefined;
+  mark();
+});
+
+// Without this, a file or link dropped on the window would replace zipdm with it.
+for (const type of ["dragover", "drop"] as const) {
+  document.addEventListener(type, (event) => {
+    if (event.defaultPrevented) return;
+    const box = (event.target as Element).closest?.("textarea, input");
+    if (box && !event.dataTransfer!.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer!.dropEffect = "none";
+  });
+}
 
 const dialog = document.querySelector<HTMLDialogElement>("#ask")!;
 
@@ -572,6 +660,8 @@ async function addLinks(now: boolean) {
         // One that fails before the server answers is never "started".
         made.link ||= link;
         made.location ||= into;
+        // It joins the end of the queue, which may be out of sight.
+        made.tr.scrollIntoView({ block: "nearest" });
         added++;
       } catch (refused) {
         refusals.push(String(refused));
@@ -650,6 +740,8 @@ const actions = {
   "stop-queue": { label: "Stop queue", can: () => !queueStopped, run: stopQueue },
   "speed-limit": { label: "Speed limit", can: () => true, run: openSpeedLimit },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
+  "move-up": { label: "Move up", can: () => canMove(-1), run: () => moveSelected(-1) },
+  "move-down": { label: "Move down", can: () => canMove(1), run: () => moveSelected(1) },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
   details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
   "clear-finished": { label: "Clear finished", can: () => [...rows].some(isFinished), run: clearFinished },
@@ -884,6 +976,7 @@ notify.addEventListener("change", async () => {
 [limitOn, limitKb] = await __TAURI__.core.invoke<[boolean, number]>("speed_limit", {});
 showSpeedLimit();
 refresh();
+order = await __TAURI__.core.invoke<number[]>("order", {});
 await __TAURI__.core.invoke("restore", {});
 
 limit.addEventListener("change", async () => {
