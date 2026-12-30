@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { kindOf } from "./dist/filetype.js";
 
+const rules = ["mp3", "mkv", "exe dmg", "pdf", "gz zip", ""].map((extensions) => ({ extensions }));
+
 test("file type by extension", () => {
   for (const [name, kind] of [
     ["song.MP3", "music"],
@@ -15,6 +17,6 @@ test("file type by extension", () => {
     ["zip", "other"],
     ["", "other"],
   ]) {
-    assert.equal(kindOf(name), kind, name);
+    assert.equal(kindOf(name, rules), kind, name);
   }
 });

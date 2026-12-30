@@ -11,7 +11,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
-use zipdm_engine::{Engine, Event};
+use zipdm_engine::{Engine, Event, Rules};
 
 /// Whether copied links are to be offered.
 static WATCHING: AtomicBool = AtomicBool::new(false);
@@ -20,12 +20,15 @@ static WATCHING: AtomicBool = AtomicBool::new(false);
 async fn add(
     link: String,
     folder: PathBuf,
+    sort: bool,
     now: bool,
     streams: usize,
     engine: State<'_, Engine>,
 ) -> Result<u64, String> {
     engine.set_streams(streams);
-    if now {
+    if sort {
+        engine.add_sorted(&link, folder, now)
+    } else if now {
         engine.add_now(&link, folder)
     } else {
         engine.add(&link, folder)
@@ -163,6 +166,17 @@ fn speed_limit(engine: State<Engine>) -> (bool, u64) {
 #[tauri::command]
 fn set_speed_limit(on: bool, kb: u64, engine: State<Engine>) -> Result<(), String> {
     engine.set_speed_limit(on, kb)
+}
+
+/// Which folder each type of file goes to.
+#[tauri::command]
+fn sorting(engine: State<Engine>) -> Rules {
+    engine.sorting()
+}
+
+#[tauri::command]
+fn set_sorting(rules: Rules, engine: State<Engine>) -> Result<(), String> {
+    engine.set_sorting(rules)
 }
 
 /// Moves a finished file to the Recycle Bin or Trash. False when it is no longer there.
@@ -320,6 +334,8 @@ fn main() {
             set_limit,
             speed_limit,
             set_speed_limit,
+            sorting,
+            set_sorting,
             open_file,
             show_in_folder,
             notifications,

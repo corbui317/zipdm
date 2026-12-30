@@ -18,6 +18,7 @@
       <label>Files at once <input id="limit" type="number" min="1" max="32" value="3" /></label>
       <label><input id="notify" type="checkbox" checked /> Notify when downloads finish</label>
       <label><input id="watch" type="checkbox" /> Watch the clipboard for links</label>
+      <button type="button" id="edit-sorting" aria-haspopup="dialog">Sorting…</button>
     </div>
     <p id="error" role="alert"></p>
     <p id="status" role="status"></p>
@@ -37,6 +38,16 @@
       <button type="button" id="clear-finished" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3h8v2H1zM1 7h6v2H1zM1 11h8v2H1zM9 8l1.4-1.4L12 8.2l3-3L16.4 6.6 12 11z" /></svg>Clear finished</button>
       <button type="button" id="details" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v3H2zM2 7h12v2H2zM2 11h8v2H2z" /></svg>Details</button>
     </div>
+    <div id="list">
+    <nav aria-label="Categories">
+      <button type="button" data-kind="" aria-pressed="true">All</button>
+      <button type="button" data-kind="music" aria-pressed="false">Music</button>
+      <button type="button" data-kind="video" aria-pressed="false">Videos</button>
+      <button type="button" data-kind="program" aria-pressed="false">Programs</button>
+      <button type="button" data-kind="document" aria-pressed="false">Documents</button>
+      <button type="button" data-kind="compressed" aria-pressed="false">Compressed</button>
+      <button type="button" data-kind="other" aria-pressed="false">Other</button>
+    </nav>
     <div id="scroll">
       <table role="grid" aria-label="Downloads" aria-multiselectable="true">
         <thead>
@@ -53,6 +64,19 @@
         <tbody></tbody>
       </table>
     </div>
+    </div>
+    <dialog id="sorting" aria-labelledby="sorting-title">
+      <form method="dialog">
+        <h2 id="sorting-title">Sorting</h2>
+        <p>A folder is a name inside Downloads, or a full path. Separate types with spaces.</p>
+        <div id="rules"></div>
+        <p id="sorting-error" role="alert"></p>
+        <div class="buttons">
+          <button type="button" value="cancel">Cancel</button>
+          <button value="ok">OK</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="add" aria-labelledby="add-title">
       <h2 id="add-title">Add URL</h2>
       <label for="links">Link, or many links</label>

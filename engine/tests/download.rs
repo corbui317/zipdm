@@ -2079,3 +2079,79 @@ async fn a_resume_answered_with_the_whole_file_starts_over_instead_of_sticking()
     assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
     assert_eq!(folder.names(), ["a.bin"]);
 }
+
+#[tokio::test]
+async fn a_finished_file_is_sorted_by_type_and_an_unknown_type_goes_to_other() {
+    let server = Server::start(vec![
+        ("/Song.MP3", Reply::ok(content(10))),
+        ("/thing.xyz", Reply::ok(content(10))),
+    ])
+    .await;
+    let folder = Folder::new("sorted");
+    let (engine, mut events) = folder.engine();
+
+    for (link, expected) in [("/Song.MP3", "Music/Song.MP3"), ("/thing.xyz", "Other/thing.xyz")] {
+        engine
+            .add_sorted(&server.url(link), folder.0.clone(), false)
+            .unwrap();
+        assert_eq!(finished_from(&mut events).await, folder.0.join(expected));
+    }
+    assert_eq!(folder.names(), ["Music", "Other"]);
+}
+
+#[tokio::test]
+async fn edited_types_and_folders_are_kept_and_used() {
+    let server = Server::start(vec![("/a.xyz", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("sort-edited");
+    let elsewhere = Folder::new("sort-elsewhere");
+    {
+        let (engine, _events) = folder.engine();
+        let mut rules = engine.sorting();
+        rules[1].folder = elsewhere.0.join("films").display().to_string();
+        rules[1].extensions = " .XYZ, mkv ".into();
+        engine.set_sorting(rules).unwrap();
+    }
+
+    let (engine, mut events) = folder.engine();
+    assert_eq!(engine.sorting()[1].extensions, "xyz mkv");
+    engine
+        .add_sorted(&server.url("/a.xyz"), folder.0.clone(), false)
+        .unwrap();
+
+    assert_eq!(
+        finished_from(&mut events).await,
+        elsewhere.0.join("films").join("a.xyz")
+    );
+    let mut rules = engine.sorting();
+    rules[0].folder = "  ".into();
+    assert!(engine.set_sorting(rules).is_err());
+}
+
+#[tokio::test]
+async fn sorted_downloads_that_finish_together_never_share_a_name() {
+    let server = Server::start(vec![("/a.zip", Reply::ok(content(100_000)))]).await;
+    let folder = Folder::new("sort-clash");
+    let (engine, mut events) = folder.engine();
+
+    engine
+        .add_sorted(&server.url("/a.zip"), folder.0.clone(), false)
+        .unwrap();
+    engine
+        .add_sorted(&server.url("/a.zip"), folder.0.clone(), false)
+        .unwrap();
+    let mut paths = [finished_from(&mut events).await, finished_from(&mut events).await];
+    paths.sort();
+
+    let compressed = folder.0.join("Compressed");
+    assert_eq!(paths, [compressed.join("a (1).zip"), compressed.join("a.zip")]);
+}
+
+async fn finished_from(events: &mut UnboundedReceiver<Event>) -> PathBuf {
+    loop {
+        match next(events).await {
+            Event::Finished { path, .. } => return path,
+            Event::Failed { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}

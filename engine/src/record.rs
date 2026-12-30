@@ -13,6 +13,9 @@ pub type Shared = Arc<Mutex<Record>>;
 pub struct Record {
     pub link: String,
     pub folder: PathBuf,
+    /// The Downloads folder to sort into by type; `None` when the file goes straight into `folder`.
+    #[serde(default)]
+    pub sort_in: Option<PathBuf>,
     pub streams: usize,
     pub paused: bool,
     /// Started by hand, so it runs even while the queue is stopped.

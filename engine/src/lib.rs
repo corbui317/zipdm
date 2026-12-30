@@ -4,15 +4,18 @@ mod checksum;
 mod name;
 mod queue;
 mod record;
+mod sort;
 mod throttle;
 
 pub use checksum::verify;
+pub use sort::{Category, Rules};
 
 use bytes::Bytes;
 use queue::{Queue, Slot};
 use record::{Part, Record, Shared};
 use reqwest::{header, Response, StatusCode};
 
+use sort::Sorting;
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -112,6 +115,7 @@ pub struct Engine {
     next_id: AtomicU64,
     queue: Arc<Queue>,
     throttle: Arc<Throttle>,
+    sorting: Arc<Sorting>,
     streams: AtomicUsize,
     downloads: Mutex<HashMap<u64, mpsc::UnboundedSender<Command>>>,
     /// Held so that a second zipdm can't write to the same downloads.
@@ -154,6 +158,7 @@ impl Engine {
             next_id: AtomicU64::new(record::ids(&state).max().unwrap_or(0) + 1),
             queue: Arc::new(Queue::load(state.join("queue.settings"))),
             throttle: Arc::new(Throttle::load(state.join("speed.settings"))),
+            sorting: Arc::new(Sorting::load(state.join("sort.settings"))),
             state,
             streams: AtomicUsize::new(8),
             downloads: Mutex::default(),
@@ -209,6 +214,16 @@ impl Engine {
         self.throttle.set(on, kb).map_err(save_error)
     }
 
+    /// Which folder each type of file goes to.
+    pub fn sorting(&self) -> Rules {
+        self.sorting.get()
+    }
+
+    /// Changes where files added from now on go. Ones already under way stay where they are.
+    pub fn set_sorting(&self, rules: Rules) -> Result<(), String> {
+        self.sorting.set(rules)
+    }
+
     /// How many connections each download added from now on uses, from 1 to 32.
     pub fn set_streams(&self, streams: usize) {
         self.streams.store(streams.clamp(1, 32), Ordering::Relaxed);
@@ -217,12 +232,17 @@ impl Engine {
     /// Starts downloading `link` into `folder`. Must be called inside a Tokio runtime.
     /// A refused link is returned as the error; anything later arrives as an [`Event`].
     pub fn add(&self, link: &str, folder: PathBuf) -> Result<u64, String> {
-        self.insert(link, folder, false)
+        self.insert(link, folder, None, false)
     }
 
     /// As [`Engine::add`], but starts straight away, even past the limit or with the queue stopped.
     pub fn add_now(&self, link: &str, folder: PathBuf) -> Result<u64, String> {
-        self.insert(link, folder, true)
+        self.insert(link, folder, None, true)
+    }
+
+    /// As [`Engine::add`], or `add_now` if `now`, but into the folder for the file's type in `downloads`.
+    pub fn add_sorted(&self, link: &str, downloads: PathBuf, now: bool) -> Result<u64, String> {
+        self.insert(link, downloads.clone(), Some(downloads), now)
     }
 
     /// The name and size the server gives for `link`, without downloading it.
@@ -250,13 +270,20 @@ impl Engine {
             .collect()
     }
 
-    fn insert(&self, link: &str, folder: PathBuf, now: bool) -> Result<u64, String> {
+    fn insert(
+        &self,
+        link: &str,
+        folder: PathBuf,
+        sort_in: Option<PathBuf>,
+        now: bool,
+    ) -> Result<u64, String> {
         let link = link.trim();
         parse(link)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let record = Record {
             link: link.to_string(),
             folder,
+            sort_in,
             streams: self.streams.load(Ordering::Relaxed),
             paused: false,
             forced: now,
@@ -388,6 +415,7 @@ impl Engine {
             events: self.events.clone(),
             queue: self.queue.clone(),
             throttle: self.throttle.clone(),
+            sorting: self.sorting.clone(),
             path: record::path(&self.state, id),
             record: Arc::new(Mutex::new(record)),
         };
@@ -479,6 +507,7 @@ struct Download {
     events: mpsc::UnboundedSender<Event>,
     queue: Arc<Queue>,
     throttle: Arc<Throttle>,
+    sorting: Arc<Sorting>,
     /// Where the record is saved.
     path: PathBuf,
     record: Shared,
@@ -909,9 +938,14 @@ impl Download {
     /// Downloads from the beginning.
     /// With `check`, a server offering a different file than before is `Changed`.
     async fn start(&self, check: bool) -> Result<(), Error> {
-        let (link, folder, streams) = {
+        let (link, mut folder, sort_in, streams) = {
             let record = self.record.lock().unwrap();
-            (record.link.clone(), record.folder.clone(), record.streams)
+            (
+                record.link.clone(),
+                record.folder.clone(),
+                record.sort_in.clone(),
+                record.streams,
+            )
         };
         let url = parse(&link)?;
         let client = &self.client;
@@ -935,6 +969,12 @@ impl Download {
                 return Err(Error::Changed);
             }
             record.start_over();
+        }
+        // The type is only known now that the server has named the file.
+        if let Some(downloads) = sort_in {
+            folder = self.sorting.folder(&downloads, &name);
+            std::fs::create_dir_all(&folder).map_err(save_error)?;
+            self.record.lock().unwrap().folder = folder.clone();
         }
 
         // Made and recorded with no await between, so a pause can't leave a file nothing knows about.
