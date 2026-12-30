@@ -79,6 +79,10 @@ pub enum Event {
     Changed {
         id: u64,
     },
+    /// The server refuses the link. What was downloaded is kept until `set_link` or `remove`.
+    Expired {
+        id: u64,
+    },
     Finished {
         id: u64,
         path: PathBuf,
@@ -104,6 +108,7 @@ enum Command {
     /// Save and stop, because zipdm is quitting.
     Close,
     StartOver,
+    NewLink(String),
     /// Say again what this download is, for an interface that has just started listening.
     Show,
 }
@@ -253,7 +258,12 @@ impl Engine {
                 name::from_response(&response),
                 ranged.or(response.content_length()),
             )),
-            Err(Error::Lost(message) | Error::Failed(message) | Error::Blocked(message)) => Err(message),
+            Err(
+                Error::Lost(message)
+                | Error::Expired(message)
+                | Error::Failed(message)
+                | Error::Blocked(message),
+            ) => Err(message),
             Err(Error::Changed) => Err(LOST.to_string()),
         }
     }
@@ -292,6 +302,8 @@ impl Engine {
             running: now,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
+            expired: false,
+            unchecked: false,
             error: None,
             finished: None,
             name: None,
@@ -391,6 +403,15 @@ impl Engine {
         self.send(id, Command::StartOver);
     }
 
+    /// Gives a stopped download a fresh link and carries on, after the same check as `resume`: a
+    /// different file is `Changed`, and nothing is joined to what is kept.
+    pub fn set_link(&self, id: u64, link: &str) -> Result<(), String> {
+        let link = link.trim();
+        parse(link)?;
+        self.send(id, Command::NewLink(link.to_string()));
+        Ok(())
+    }
+
     fn send(&self, id: u64, command: Command) {
         if let Some(download) = self.downloads.lock().unwrap().get(&id) {
             let _ = download.send(command);
@@ -431,6 +452,8 @@ enum Error {
     Changed,
     /// The connection or the server let us down, so trying again may work.
     Lost(String),
+    /// The server refuses the link. Only a fresh one will do.
+    Expired(String),
     Failed(String),
     /// The sorting folder can't be made. The link is kept, to try again once the rules are fixed.
     Blocked(String),
@@ -449,8 +472,14 @@ fn refused(status: StatusCode, message: String) -> Error {
             status,
             StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
         );
+    let expired = matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+    );
     if passing {
         Error::Lost(message)
+    } else if expired {
+        Error::Expired(message)
     } else {
         Error::Failed(message)
     }
@@ -497,6 +526,7 @@ enum End {
     Held,
     Removed,
     Changed,
+    Expired(String),
     /// The engine was dropped.
     Closed,
     Lost(String),
@@ -559,12 +589,33 @@ impl Download {
                         {
                             let mut record = self.record.lock().unwrap();
                             record.paused = false;
-                            retrying = record.changed;
+                            retrying = record.changed || record.expired;
                             record.changed = false;
+                            record.expired = false;
                         }
                         self.save().await;
                     }
                     Some(Command::Remove) if self.removed() => return,
+                    Some(Command::NewLink(link)) => {
+                        slot = Some(self.by_hand());
+                        queued = None;
+                        // Checked against what is kept before anything is joined to it.
+                        retrying = true;
+                        {
+                            let mut record = self.record.lock().unwrap();
+                            record.link = link;
+                            // Saved, so a stop or a restart before the server answers can't skip the check.
+                            record.unchecked = true;
+                            record.error = None;
+                            record.paused = false;
+                            record.changed = false;
+                            record.expired = false;
+                        }
+                        self.save().await;
+                        self.show();
+                    }
+                    // Not while the link is dead: it would only lose what is kept.
+                    Some(Command::StartOver) if self.record.lock().unwrap().expired => {}
                     Some(Command::StartOver) => match self.delete_partial() {
                         Ok(()) => {
                             slot = Some(self.by_hand());
@@ -652,8 +703,8 @@ impl Download {
                         self.announce();
                         queued = Some(self.emit_queued());
                     }
-                    // Only a stopped download is offered it.
-                    Some(Command::StartOver) => {}
+                    // Only a stopped download is offered these.
+                    Some(Command::StartOver | Command::NewLink(_)) => {}
                     Some(Command::Close) | None => return,
                 }
                 continue;
@@ -665,7 +716,9 @@ impl Download {
             };
             let end = match self.run(&mut commands, retrying).await {
                 // A new link that has never answered may be a typo, so that fails straight away.
-                End::Lost(message) if !(keep || self.record.lock().unwrap().name.is_some()) => {
+                End::Lost(message) | End::Expired(message)
+                    if !(keep || self.record.lock().unwrap().name.is_some()) =>
+                {
                     End::Failed(message)
                 }
                 End::Blocked(message) => {
@@ -738,6 +791,18 @@ impl Download {
                     drop(slot.take());
                     self.emit(Event::Changed { id });
                 }
+                End::Expired(message) => {
+                    keep = true;
+                    {
+                        let mut record = self.record.lock().unwrap();
+                        record.paused = true;
+                        record.expired = true;
+                        record.error = Some(message);
+                    }
+                    self.save().await;
+                    drop(slot.take());
+                    self.emit(Event::Expired { id });
+                }
                 End::Closed => return self.save().await,
                 // shortcut: one that can't resume starts over on every try, so a server that always cuts it
                 // short uses data until the user stops it; limit the tries if that happens in practice.
@@ -784,7 +849,7 @@ impl Download {
                                     self.emit_retrying();
                                     continue;
                                 }
-                                Some(Command::StartOver) => continue,
+                                Some(Command::StartOver | Command::NewLink(_)) => continue,
                                 Some(Command::Close) | None => return,
                             },
                         }
@@ -880,6 +945,7 @@ impl Download {
                     Ok(()) => break,
                     Err(Error::Changed) => return End::Changed,
                     Err(Error::Lost(message)) => return End::Lost(message),
+                    Err(Error::Expired(message)) => return End::Expired(message),
                     Err(Error::Failed(message)) => return End::Failed(message),
                     Err(Error::Blocked(message)) => return End::Blocked(message),
                 },
@@ -888,7 +954,7 @@ impl Download {
                     Some(Command::Pause) => return End::Paused,
                     Some(Command::Hold) => return End::Held,
                     Some(Command::Remove) => return End::Removed,
-                    Some(Command::Resume | Command::StartOver) => {}
+                    Some(Command::Resume | Command::StartOver | Command::NewLink(_)) => {}
                     Some(Command::Show) => {
                         self.show();
                         if retrying {
@@ -974,7 +1040,10 @@ impl Download {
         {
             let mut record = self.record.lock().unwrap();
             let resized = record.total.is_some() && record.total != total;
-            if check && record.name.is_some() && (resized || record.version != version(&response)) {
+            if (check || record.unchecked)
+                && record.name.is_some()
+                && (resized || record.version != version(&response))
+            {
                 return Err(Error::Changed);
             }
             record.start_over();
@@ -1238,9 +1307,14 @@ impl Download {
 
     fn announce(&self) {
         self.show();
-        let (paused, changed, finished) = {
+        let (paused, changed, expired, finished) = {
             let record = self.record.lock().unwrap();
-            (record.paused, record.changed, record.finished.clone())
+            (
+                record.paused,
+                record.changed,
+                record.expired,
+                record.finished.clone(),
+            )
         };
         if let Some((path, marked)) = finished {
             self.emit(Event::Finished {
@@ -1251,6 +1325,8 @@ impl Download {
             });
         } else if changed {
             self.emit(Event::Changed { id: self.id });
+        } else if expired {
+            self.emit(Event::Expired { id: self.id });
         } else if paused {
             self.emit(Event::Paused { id: self.id });
         }

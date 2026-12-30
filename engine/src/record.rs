@@ -33,6 +33,12 @@ pub struct Record {
     /// Stopped because the server has a different file now.
     #[serde(default)]
     pub changed: bool,
+    /// Stopped because the server refuses the link, until a fresh one is given.
+    #[serde(default)]
+    pub expired: bool,
+    /// Given a fresh link whose file hasn't been compared yet.
+    #[serde(default)]
+    pub unchecked: bool,
     #[serde(default)]
     pub error: Option<String>,
     /// Where the finished file went, and whether it could be marked as from the internet.
@@ -95,6 +101,7 @@ impl Record {
         }
         self.name = None;
         self.complete = false;
+        self.unchecked = false;
         self.parts = Vec::new();
     }
 }
