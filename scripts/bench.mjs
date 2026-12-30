@@ -45,13 +45,14 @@ const server = createServer(async (request, response) => {
     const chunk = data.subarray(at, Math.min(at + 65536, to));
     const now = performance.now();
     let when = now;
+    // A late timer is made up for (up to 100 ms), or one connection loses line time that eight would not.
     if (limit.each) {
       when = Math.max(when, free);
-      free = Math.max(free, now) + chunk.length / limit.each * 1000;
+      free = Math.max(free, now - 100) + chunk.length / limit.each * 1000;
     }
     if (limit.all) {
       when = Math.max(when, allFree);
-      allFree = Math.max(allFree, now) + chunk.length / limit.all * 1000;
+      allFree = Math.max(allFree, now - 100) + chunk.length / limit.all * 1000;
     }
     if (when - now > 1) await sleep(when - now);
     if (!response.write(chunk) && !response.destroyed) await drained(response);
@@ -202,13 +203,22 @@ for (const url of PUBLIC) {
 
 const sweep = async (title, values, run, rows) => {
   report(`\n| ${title} | ${values.join(' | ')} |\n| --- |${' --- |'.repeat(values.length)}`);
-  for (const [name, limits, size, count] of rows) {
+  for (const [name, limits, urls, expected] of rows) {
     limit = limits;
-    const times = await compare(values.map(run), local(size, count), wanted(size, count));
-    report(`| ${name} | ${times.map((t) => t.toFixed(2)).join(' | ')} |`);
+    try {
+      const times = await compare(values.map(run), urls, expected);
+      report(`| ${name} | ${times.map((t) => t.toFixed(2)).join(' | ')} |`);
+    } catch (error) {
+      if (!PUBLIC.includes(name)) throw error;
+      report(`| ${name} | not measured: ${error.message} |`);
+    }
   }
 };
-await sweep('Streams per file', [1, 2, 4, 8, 16], (n) => (folder, urls) => zipdm(folder, urls, n), scenarios.slice(0, 3));
-await sweep('Files at once', [1, 3, 6], (n) => (folder, urls) => zipdm(folder, urls, 8, n), scenarios.slice(3));
+const rows = scenarios.slice(0, 3).map(([name, limits, size]) => [name, limits, local(size), wanted(size)]);
+await sweep('Streams per file', [1, 2, 4, 8, 16], (n) => (folder, urls) => zipdm(folder, urls, n),
+  [...rows, ...PUBLIC.map((url) => [url, {}, [url], []])]);
+// Slow connections on a fast line, so that one file at a time leaves most of the line idle.
+await sweep('Files at once', [1, 3, 6], (n) => (folder, urls) => zipdm(folder, urls, 8, n),
+  [['6 × 20 MB, 1 MB/s per connection, 40 MB/s line', { each: MB, all: 40 * MB }, local(20 * MB, 6), wanted(20 * MB, 6)]]);
 
 server.close();

@@ -1,8 +1,8 @@
-name: Speed against Chrome
+name: Stage 1 measurements
 on:
   workflow_dispatch:
   push:
-    paths: [.github/workflows/bench.yml, scripts/bench.mjs, engine/examples/bench.rs]
+    paths: [.github/workflows/bench.yml, scripts/bench.mjs, engine/examples/bench.rs, engine/tests/**]
 permissions:
   contents: read
 jobs:
@@ -21,3 +21,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo build --release --locked -p zipdm-engine --example bench
       - run: node scripts/bench.mjs
+      # Every push runs this once; here it is repeated many times over.
+      - run: cargo test --locked -p zipdm-engine --test download kills_quits_and -- --nocapture
+        if: ${{ !cancelled() }}
+        env:
+          ZIPDM_STRESS_RUNS: 40

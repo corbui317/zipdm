@@ -2408,15 +2408,24 @@ async fn stress_process() {
     engine.restore();
     let urls: Vec<String> = urls.split(' ').map(str::to_string).collect();
     let listed = engine.listed(urls.clone());
-    for url in urls.iter().filter(|url| !listed.contains(url)) {
+    // A kill just after the rename drops a finished download from the list, so its file says it is done.
+    let dropped =
+        |url: &&String| !listed.contains(url) && folder.0.join(url.rsplit('/').next().unwrap()).exists();
+    let mut gone = urls.iter().filter(dropped).count();
+    for url in urls.iter().filter(|url| !listed.contains(url) && !dropped(url)) {
         engine.add(url, folder.0.clone()).unwrap();
     }
     let quit_after = std::env::var("STRESS_QUIT_MS").ok().map(|ms| ms.parse().unwrap());
     let all_finished = async {
         let mut done = std::collections::HashSet::new();
-        while done.len() < urls.len() {
+        while done.len() + gone < urls.len() {
             match events.recv().await.expect("engine stopped") {
                 Event::Finished { id, .. } => done.insert(id),
+                // The same kill, met by this start.
+                Event::Removed { .. } => {
+                    gone += 1;
+                    continue;
+                }
                 Event::Failed { id, message, .. } => panic!("download {id} failed: {message}"),
                 _ => continue,
             };
@@ -2461,7 +2470,8 @@ async fn kills_quits_and_network_cuts_together_never_corrupt_a_file() {
 
 async fn stress(seed: u64) {
     println!("ZIPDM_STRESS_SEED={seed}");
-    let mut random = seed | 1;
+    // Spread out, so that neighbouring seeds don't make the same choices.
+    let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let files = [
         ("a.bin", 1_500_000, Parts::Honest),
         ("b.bin", 1_100_007, Parts::Honest),
@@ -2504,7 +2514,10 @@ async fn stress(seed: u64) {
         }
         let mut child = command.spawn().unwrap();
         let started = std::time::Instant::now();
-        let mut trouble = started + Duration::from_millis(300 + roll(&mut random, 1_500));
+        let requests = server.ranges().len();
+        // Faults are timed from what the server has seen, as starting a process can take over a second.
+        // None before every link has been added and named: a new link that can't connect is let go.
+        let mut next_fault = None;
         loop {
             if let Some(status) = child.try_wait().unwrap() {
                 if status.code() == Some(QUIT) {
@@ -2519,13 +2532,17 @@ async fn stress(seed: u64) {
                 server.come_back();
                 network_back = None;
             }
+            let under_way = server.ranges().len() > requests && (start > 0 || server.sent() >= 100_000);
+            if next_fault.is_none() && under_way {
+                next_fault = Some(now + Duration::from_millis(100 + roll(&mut random, 1_500)));
+            }
             if calm {
                 if started.elapsed() >= Duration::from_secs(120) {
                     let _ = child.kill();
                     panic!("seed {seed}: stuck after {kills} kills, {quits} quits, {cuts} cuts");
                 }
-            } else if now >= trouble {
-                trouble = now + Duration::from_millis(100 + roll(&mut random, 1_500));
+            } else if next_fault.is_some_and(|at| now >= at) {
+                next_fault = Some(now + Duration::from_millis(100 + roll(&mut random, 1_500)));
                 // A network cut can outlast the process, so some restarts happen offline.
                 if roll(&mut random, 2) == 0 {
                     server.go_down();
@@ -2543,6 +2560,20 @@ async fn stress(seed: u64) {
     }
 
     println!("{kills} kills, {quits} quits, {cuts} network cuts");
+    assert!(
+        kills + quits >= 3,
+        "seed {seed}: too few restarts to mean anything"
+    );
+    // Some request picked up inside a stream's share, so data was kept and not all fetched again.
+    let share_starts: Vec<usize> = files
+        .iter()
+        .flat_map(|&(_, size, _)| (0..8).map(move |i| size / 8 * i + i.min(size % 8)))
+        .collect();
+    let resumed = server.ranges().iter().any(|range| {
+        let from = range.strip_prefix("bytes=").and_then(|r| r.split_once('-'));
+        from.is_some_and(|(from, _)| !share_starts.contains(&from.parse().unwrap()))
+    });
+    assert!(resumed, "seed {seed}: nothing was ever resumed");
     let names: Vec<&str> = files.iter().map(|f| f.0).collect();
     assert_eq!(folder.names(), names, "seed {seed}");
     for (i, &(name, size, _)) in files.iter().enumerate() {
