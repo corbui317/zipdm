@@ -1987,3 +1987,49 @@ async fn add_now_starts_although_the_queue_is_stopped() {
 
     while !matches!(next(&mut events).await, Event::Finished { .. }) {}
 }
+
+#[tokio::test]
+async fn a_server_that_sends_only_from_the_start_is_found_out_and_cant_be_resumed() {
+    let body = content(100_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Ignored))]).await;
+    let folder = Folder::new("ignores-parts");
+
+    let events = download(&server.url("/a.bin"), &folder.0).await;
+
+    let last = events.iter().rev().find_map(|e| match e {
+        Event::Started { resumable, .. } => Some(*resumable),
+        _ => None,
+    });
+    assert_eq!(last, Some(Some(false)), "{events:?}");
+    assert_eq!(std::fs::read(finished_path(&events)).unwrap(), body);
+}
+
+#[tokio::test]
+async fn a_resume_answered_with_the_whole_file_starts_over_instead_of_sticking() {
+    let body = content(200_000);
+    let reply = Reply::ok(body.clone()).parts(Parts::Ignored).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let folder = Folder::new("ignores-resume");
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+
+    engine.resume(id);
+    let seen = until(&mut events, finished).await;
+
+    let found_out = seen.iter().any(|e| {
+        matches!(
+            e,
+            Event::Started {
+                resumable: Some(false),
+                ..
+            }
+        )
+    });
+    assert!(found_out, "{seen:?}");
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
+    assert_eq!(folder.names(), ["a.bin"]);
+}
