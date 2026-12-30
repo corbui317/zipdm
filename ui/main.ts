@@ -94,12 +94,12 @@ function date(seconds: number) {
 }
 
 // The ids in the order the user put them. The top of the table downloads first.
-let order: number[] = [];
+let queueOrder: number[] = [];
 
 // Downloads that haven't been moved come after those that have, oldest first.
 function place(id: number) {
-  const at = order.indexOf(id);
-  return at < 0 ? order.length + id : at;
+  const at = queueOrder.indexOf(id);
+  return at < 0 ? queueOrder.length + id : at;
 }
 
 // Events can arrive before `add` returns, so either side may create the row.
@@ -244,24 +244,29 @@ table.addEventListener("keydown", (event) => {
 });
 
 function arrange(next: HTMLTableRowElement[]) {
-  if (next.every((tr, i) => tr === allRows()[i])) return;
+  if (!differs(next)) return;
   // Moving a row takes focus from it.
   const focused = document.activeElement as HTMLElement;
   table.append(...next);
   focused.focus();
-  order = next.map((tr) => Number(tr.dataset.id));
+  queueOrder = next.map((tr) => Number(tr.dataset.id));
   error.textContent = "";
-  __TAURI__.core.invoke("reorder", { ids: order }).catch((refused) => (error.textContent = String(refused)));
+  __TAURI__.core.invoke("reorder", { ids: queueOrder }).catch((refused) => (error.textContent = String(refused)));
   refresh();
 }
 
 const stepped = (by: -1 | 1) => step(allRows(), new Set(allRows().filter(isSelected)), by);
-const canMove = (by: -1 | 1) => stepped(by).some((tr, i) => tr !== allRows()[i]);
+const canMove = (by: -1 | 1) => differs(stepped(by));
+// Read once: each `allRows()` copies the whole table.
+function differs(next: HTMLTableRowElement[]) {
+  const now = allRows();
+  return next.some((tr, i) => tr !== now[i]);
+}
 
 function moveSelected(by: -1 | 1) {
   const chosen = selected();
   arrange(stepped(by));
-  chosen[0]?.[1].tr.scrollIntoView({ block: "nearest" });
+  allRows().find(isSelected)?.scrollIntoView({ block: "nearest" });
   announce(`${names(chosen)} moved ${by < 0 ? "up" : "down"}`);
 }
 
@@ -306,6 +311,11 @@ table.addEventListener("drop", (event) => {
   arrange(move(allRows(), dragged, tr, below(tr, event.clientY)));
 });
 
+// Nothing happens if dropped out there, so no line says it would.
+table.addEventListener("dragleave", (event) => {
+  if (!table.contains(event.relatedTarget as Node | null)) mark();
+});
+
 table.addEventListener("dragend", () => {
   dragged = undefined;
   mark();
@@ -315,7 +325,8 @@ table.addEventListener("dragend", () => {
 for (const type of ["dragover", "drop"] as const) {
   document.addEventListener(type, (event) => {
     if (event.defaultPrevented) return;
-    const box = (event.target as Element).closest?.("textarea, input");
+    // Only boxes that take text: a link dropped on a checkbox would still be opened.
+    const box = (event.target as Element).closest?.("textarea:read-write, input:read-write:not([type=checkbox])");
     if (box && !event.dataTransfer!.types.includes("Files")) return;
     event.preventDefault();
     event.dataTransfer!.dropEffect = "none";
@@ -474,6 +485,11 @@ function drop(id: number) {
   // First, so focus is back on the row before it is checked.
   if (id === shown) panel.close();
   const focused = row.tr.contains(document.activeElement);
+  // A removed row never says its drag ended.
+  if (dragged?.has(row.tr)) {
+    dragged = undefined;
+    mark();
+  }
   row.tr.remove();
   rows.delete(id);
   if (focused) (next as HTMLElement | null)?.focus();
@@ -853,6 +869,8 @@ function timeLeft(seconds: number) {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
+// Before listening, so no row is placed without it.
+queueOrder = await __TAURI__.core.invoke<number[]>("order", {});
 await __TAURI__.event.listen<Download>("download", ({ payload }) => {
   if (payload.type === "removed") {
     const gone = rows.get(payload.id);
@@ -976,7 +994,6 @@ notify.addEventListener("change", async () => {
 [limitOn, limitKb] = await __TAURI__.core.invoke<[boolean, number]>("speed_limit", {});
 showSpeedLimit();
 refresh();
-order = await __TAURI__.core.invoke<number[]>("order", {});
 await __TAURI__.core.invoke("restore", {});
 
 limit.addEventListener("change", async () => {

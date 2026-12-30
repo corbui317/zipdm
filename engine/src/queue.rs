@@ -33,6 +33,7 @@ struct State {
 }
 
 impl State {
+    /// shortcut: a linear search; keep a map of positions if thousands are ever queued.
     fn place(&self, id: u64) -> (usize, u64) {
         let at = self.order.iter().position(|&listed| listed == id);
         (at.unwrap_or(self.order.len()), id)
@@ -143,13 +144,17 @@ impl Queue {
     pub fn take(self: &Arc<Self>, id: u64) -> Option<Slot> {
         let mut state = self.state.lock().unwrap();
         let stopped = state.settings.stopped;
+        // Checked first: every waiting download asks on every change.
+        if state.closing || state.running >= state.settings.limit {
+            return None;
+        }
         let next = state
             .waiting
             .iter()
             .filter(|(_, &by_hand)| by_hand || !stopped)
             .map(|(&id, _)| id)
             .min_by_key(|&id| state.place(id));
-        if state.closing || state.running >= state.settings.limit || next != Some(id) {
+        if next != Some(id) {
             return None;
         }
         state.waiting.remove(&id);
