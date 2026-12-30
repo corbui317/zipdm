@@ -39,31 +39,31 @@
       <button type="button" id="details" aria-disabled="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v3H2zM2 7h12v2H2zM2 11h8v2H2z" /></svg>Details</button>
     </div>
     <div id="list">
-    <nav aria-label="Categories">
-      <button type="button" data-kind="" aria-pressed="true">All</button>
-      <button type="button" data-kind="music" aria-pressed="false">Music</button>
-      <button type="button" data-kind="video" aria-pressed="false">Videos</button>
-      <button type="button" data-kind="program" aria-pressed="false">Programs</button>
-      <button type="button" data-kind="document" aria-pressed="false">Documents</button>
-      <button type="button" data-kind="compressed" aria-pressed="false">Compressed</button>
-      <button type="button" data-kind="other" aria-pressed="false">Other</button>
-    </nav>
-    <div id="scroll">
-      <table role="grid" aria-label="Downloads" aria-multiselectable="true">
-        <thead>
-          <tr>
-            <th scope="col">Name</th>
-            <th scope="col">Size</th>
-            <th scope="col">Progress</th>
-            <th scope="col">Status</th>
-            <th scope="col">Speed</th>
-            <th scope="col">Time left</th>
-            <th scope="col">Date added</th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
-    </div>
+      <nav aria-label="Categories">
+        <button type="button" data-kind="" aria-pressed="true">All</button>
+        <button type="button" data-kind="music" aria-pressed="false">Music</button>
+        <button type="button" data-kind="video" aria-pressed="false">Videos</button>
+        <button type="button" data-kind="program" aria-pressed="false">Programs</button>
+        <button type="button" data-kind="document" aria-pressed="false">Documents</button>
+        <button type="button" data-kind="compressed" aria-pressed="false">Compressed</button>
+        <button type="button" data-kind="other" aria-pressed="false">Other</button>
+      </nav>
+      <div id="scroll">
+        <table role="grid" aria-label="Downloads" aria-multiselectable="true">
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Size</th>
+              <th scope="col">Progress</th>
+              <th scope="col">Status</th>
+              <th scope="col">Speed</th>
+              <th scope="col">Time left</th>
+              <th scope="col">Date added</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
     <dialog id="sorting" aria-labelledby="sorting-title">
       <form method="dialog">

@@ -76,6 +76,18 @@ impl Record {
         self.parts.iter().map(|part| part.done).sum()
     }
 
+    /// Whether a missing partial file has really been deleted, rather than being on a drive that's away:
+    /// its folder is there, or was a sorting folder inside Downloads that has been deleted too.
+    pub fn gone_for_good(&self) -> bool {
+        let deleted = || {
+            let missing = std::fs::symlink_metadata(&self.folder)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let inside = |downloads: &PathBuf| downloads.is_dir() && self.folder.starts_with(downloads);
+            missing && self.sort_in.as_ref().is_some_and(inside)
+        };
+        self.folder.is_dir() || deleted()
+    }
+
     /// Forgets everything learned from the server, so the download starts over.
     pub fn start_over(&mut self) {
         if let Some(temporary) = self.temporary.take() {

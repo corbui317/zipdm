@@ -1,7 +1,7 @@
 //! Which folder a file goes to, by its type.
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -61,9 +61,17 @@ impl Sorting {
     /// Applies the rules even if saving them fails. A category with no folder is refused.
     pub fn set(&self, mut rules: Rules) -> Result<(), String> {
         for category in &mut rules {
-            category.folder = category.folder.trim().to_string();
+            // Windows' "Copy as path" adds quotes.
+            category.folder = category.folder.trim().trim_matches('"').to_string();
             if category.folder.is_empty() {
                 return Err("Every type needs a folder.".to_string());
+            }
+            // "C:Music" means a different place depending on where zipdm was started.
+            let mut parts = Path::new(&category.folder).components();
+            if matches!(parts.next(), Some(Component::Prefix(_)))
+                && !matches!(parts.next(), Some(Component::RootDir))
+            {
+                return Err(format!("{} needs a \\ after the drive letter.", category.folder));
             }
             category.extensions = category
                 .extensions
@@ -85,12 +93,14 @@ impl Sorting {
     /// The folder for a file called `name`, inside `downloads` unless its category has a full path.
     pub fn folder(&self, downloads: &Path, name: &str) -> PathBuf {
         let rules = self.rules.lock().unwrap();
-        let extension = name
-            .rsplit_once('.')
-            .map_or(String::new(), |(_, e)| e.to_lowercase());
+        let name = name.to_lowercase();
         let category = rules[..5]
             .iter()
-            .find(|c| c.extensions.split(' ').any(|e| !e.is_empty() && e == extension))
+            .find(|c| {
+                c.extensions
+                    .split_whitespace()
+                    .any(|e| name.ends_with(&format!(".{e}")))
+            })
             .unwrap_or(&rules[5]);
         downloads.join(&category.folder)
     }

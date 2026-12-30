@@ -587,7 +587,7 @@ async function addLinks(now: boolean) {
         const args = { link, folder: into, sort, now, streams: count };
         const id = await __TAURI__.core.invoke<number>("add", args);
         const made = row(id);
-        made.name.textContent ||= link;
+        if (!made.name.textContent) setName(made, link);
         // One that fails before the server answers is never "started".
         made.link ||= link;
         made.location ||= into;

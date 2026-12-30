@@ -219,7 +219,7 @@ impl Engine {
         self.sorting.get()
     }
 
-    /// Changes where files added from now on go. Ones already under way stay where they are.
+    /// Changes where files go. One already saving into a folder stays there unless it has to start over.
     pub fn set_sorting(&self, rules: Rules) -> Result<(), String> {
         self.sorting.set(rules)
     }
@@ -253,7 +253,7 @@ impl Engine {
                 name::from_response(&response),
                 ranged.or(response.content_length()),
             )),
-            Err(Error::Lost(message) | Error::Failed(message)) => Err(message),
+            Err(Error::Lost(message) | Error::Failed(message) | Error::Blocked(message)) => Err(message),
             Err(Error::Changed) => Err(LOST.to_string()),
         }
     }
@@ -432,6 +432,8 @@ enum Error {
     /// The connection or the server let us down, so trying again may work.
     Lost(String),
     Failed(String),
+    /// The sorting folder can't be made. The link is kept, to try again once the rules are fixed.
+    Blocked(String),
 }
 
 impl From<String> for Error {
@@ -499,6 +501,7 @@ enum End {
     Closed,
     Lost(String),
     Failed(String),
+    Blocked(String),
 }
 
 struct Download {
@@ -665,6 +668,10 @@ impl Download {
                 End::Lost(message) if !(keep || self.record.lock().unwrap().name.is_some()) => {
                     End::Failed(message)
                 }
+                End::Blocked(message) => {
+                    keep = true;
+                    End::Failed(message)
+                }
                 end => end,
             };
             match end {
@@ -784,6 +791,7 @@ impl Download {
                         break;
                     }
                 }
+                End::Blocked(_) => unreachable!("turned into Failed above"),
                 End::Failed(message) => {
                     let resumable = {
                         let mut record = self.record.lock().unwrap();
@@ -817,7 +825,7 @@ impl Download {
             if let Some(temporary) = record.temporary.clone().filter(|_| record.name.is_some()) {
                 let length = match std::fs::metadata(&temporary) {
                     Ok(metadata) => Some(metadata.len()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && record.folder.is_dir() => {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && record.gone_for_good() => {
                         None
                     }
                     // An unplugged or offline drive: the data may well still be there.
@@ -873,6 +881,7 @@ impl Download {
                     Err(Error::Changed) => return End::Changed,
                     Err(Error::Lost(message)) => return End::Lost(message),
                     Err(Error::Failed(message)) => return End::Failed(message),
+                    Err(Error::Blocked(message)) => return End::Blocked(message),
                 },
                 // Returning drops the transfer, which stops every stream.
                 command = commands.recv() => match command {
@@ -973,7 +982,7 @@ impl Download {
         // The type is only known now that the server has named the file.
         if let Some(downloads) = sort_in {
             folder = self.sorting.folder(&downloads, &name);
-            std::fs::create_dir_all(&folder).map_err(save_error)?;
+            std::fs::create_dir_all(&folder).map_err(|error| Error::Blocked(save_error(error)))?;
             self.record.lock().unwrap().folder = folder.clone();
         }
 

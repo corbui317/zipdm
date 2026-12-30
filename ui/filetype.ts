@@ -7,9 +7,8 @@ export type Kind = (typeof kinds)[number];
 export type Category = { folder: string; extensions: string };
 
 export function kindOf(name: string, rules: Category[]): Kind {
-  const dot = name.lastIndexOf(".");
-  const extension = dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+  const lower = name.toLowerCase();
   // The last takes whatever the rest don't.
-  const found = rules.slice(0, -1).findIndex((rule) => extension && rule.extensions.split(" ").includes(extension));
+  const found = rules.slice(0, -1).findIndex((rule) => rule.extensions.split(" ").some((e) => e && lower.endsWith(`.${e}`)));
   return kinds[found] ?? "other";
 }

@@ -2094,7 +2094,10 @@ async fn a_finished_file_is_sorted_by_type_and_an_unknown_type_goes_to_other() {
         engine
             .add_sorted(&server.url(link), folder.0.clone(), false)
             .unwrap();
-        assert_eq!(finished_from(&mut events).await, folder.0.join(expected));
+        assert_eq!(
+            finished_path(&until(&mut events, finished).await).to_path_buf(),
+            folder.0.join(expected)
+        );
     }
     assert_eq!(folder.names(), ["Music", "Other"]);
 }
@@ -2119,7 +2122,7 @@ async fn edited_types_and_folders_are_kept_and_used() {
         .unwrap();
 
     assert_eq!(
-        finished_from(&mut events).await,
+        finished_path(&until(&mut events, finished).await).to_path_buf(),
         elsewhere.0.join("films").join("a.xyz")
     );
     let mut rules = engine.sorting();
@@ -2139,19 +2142,76 @@ async fn sorted_downloads_that_finish_together_never_share_a_name() {
     engine
         .add_sorted(&server.url("/a.zip"), folder.0.clone(), false)
         .unwrap();
-    let mut paths = [finished_from(&mut events).await, finished_from(&mut events).await];
+    let mut paths = [
+        finished_path(&until(&mut events, finished).await).to_path_buf(),
+        finished_path(&until(&mut events, finished).await).to_path_buf(),
+    ];
     paths.sort();
 
     let compressed = folder.0.join("Compressed");
     assert_eq!(paths, [compressed.join("a (1).zip"), compressed.join("a.zip")]);
 }
 
-async fn finished_from(events: &mut UnboundedReceiver<Event>) -> PathBuf {
-    loop {
-        match next(events).await {
-            Event::Finished { path, .. } => return path,
-            Event::Failed { message, .. } => panic!("{message}"),
-            _ => {}
-        }
-    }
+#[tokio::test]
+async fn a_sorting_folder_that_cant_be_made_keeps_the_download() {
+    let server = Server::start(vec![("/src.tar.gz", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("sort-blocked");
+    std::fs::write(
+        folder.0.join("Compressed"),
+        "a file, so no folder can have this name",
+    )
+    .unwrap();
+    let (engine, mut events) = folder.engine();
+    let mut rules = engine.sorting();
+    rules[4].extensions = "tar.gz".into();
+    engine.set_sorting(rules).unwrap();
+
+    let id = engine
+        .add_sorted(&server.url("/src.tar.gz"), folder.0.clone(), false)
+        .unwrap();
+    let seen = until(&mut events, |e| matches!(e, Event::Failed { .. })).await;
+    assert!(
+        matches!(seen.last(), Some(Event::Failed { resumable: true, .. })),
+        "{seen:?}"
+    );
+
+    std::fs::remove_file(folder.0.join("Compressed")).unwrap();
+    engine.resume(id);
+    let path = finished_path(&until(&mut events, finished).await).to_path_buf();
+    assert_eq!(path, folder.0.join("Compressed").join("src.tar.gz"));
+}
+
+#[tokio::test]
+async fn a_stopped_download_whose_sorting_folder_was_deleted_starts_again() {
+    let body = content(100_000);
+    let server = Server::start(vec![(
+        "/a.zip",
+        Reply::ok(body.clone()).hold_halfway(Arc::default()),
+    )])
+    .await;
+    let folder = Folder::new("sort-deleted");
+    let (engine, mut events) = folder.engine();
+    let id = engine
+        .add_sorted(&server.url("/a.zip"), folder.0.clone(), false)
+        .unwrap();
+    until(&mut events, |e| matches!(e, Event::Progress { .. })).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+
+    std::fs::remove_dir_all(folder.0.join("Compressed")).unwrap();
+    server.replace("/a.zip", Reply::ok(body.clone()));
+    engine.resume(id);
+
+    let path = finished_path(&until(&mut events, finished).await).to_path_buf();
+    assert_eq!(std::fs::read(path).unwrap(), body);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_folder_relative_to_a_drive_is_refused() {
+    let folder = Folder::new("sort-drive");
+    let (engine, _events) = folder.engine();
+    let mut rules = engine.sorting();
+    rules[0].folder = "C:Music".into();
+    assert!(engine.set_sorting(rules).is_err());
 }
