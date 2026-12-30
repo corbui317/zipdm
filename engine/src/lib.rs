@@ -4,6 +4,7 @@ mod checksum;
 mod name;
 mod queue;
 mod record;
+mod throttle;
 
 pub use checksum::verify;
 
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use throttle::Throttle;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -109,6 +111,7 @@ pub struct Engine {
     state: PathBuf,
     next_id: AtomicU64,
     queue: Arc<Queue>,
+    throttle: Arc<Throttle>,
     streams: AtomicUsize,
     downloads: Mutex<HashMap<u64, mpsc::UnboundedSender<Command>>>,
     /// Held so that a second zipdm can't write to the same downloads.
@@ -150,6 +153,7 @@ impl Engine {
             events,
             next_id: AtomicU64::new(record::ids(&state).max().unwrap_or(0) + 1),
             queue: Arc::new(Queue::load(state.join("queue.settings"))),
+            throttle: Arc::new(Throttle::load(state.join("speed.settings"))),
             state,
             streams: AtomicUsize::new(8),
             downloads: Mutex::default(),
@@ -193,6 +197,16 @@ impl Engine {
             let _ = download.send(Command::Hold);
         }
         saved
+    }
+
+    /// Whether the speed limit is on, and its KB a second.
+    pub fn speed_limit(&self) -> (bool, u64) {
+        self.throttle.get()
+    }
+
+    /// The speed all downloads share, in KB (1024 bytes) a second. Applies to running ones too.
+    pub fn set_speed_limit(&self, on: bool, kb: u64) -> Result<(), String> {
+        self.throttle.set(on, kb).map_err(save_error)
     }
 
     /// How many connections each download added from now on uses, from 1 to 32.
@@ -373,6 +387,7 @@ impl Engine {
             client: self.client.clone(),
             events: self.events.clone(),
             queue: self.queue.clone(),
+            throttle: self.throttle.clone(),
             path: record::path(&self.state, id),
             record: Arc::new(Mutex::new(record)),
         };
@@ -463,6 +478,7 @@ struct Download {
     client: reqwest::Client,
     events: mpsc::UnboundedSender<Event>,
     queue: Arc<Queue>,
+    throttle: Arc<Throttle>,
     /// Where the record is saved.
     path: PathBuf,
     record: Shared,
@@ -977,9 +993,18 @@ impl Download {
             response.url().clone(),
             Counted::new(&live),
             live.clone(),
-            receive(response, file, first_length, rest, self.record.clone(), 0),
+            receive(
+                response,
+                file,
+                first_length,
+                rest,
+                self.record.clone(),
+                0,
+                self.throttle.clone(),
+            ),
             self.record.clone(),
             0,
+            self.throttle.clone(),
         ));
         if streams > 1 {
             match opening.await {
@@ -1127,9 +1152,18 @@ impl Download {
             response.url().clone(),
             Counted::new(live),
             live.clone(),
-            receive(response, file, length, None, self.record.clone(), part),
+            receive(
+                response,
+                file,
+                length,
+                None,
+                self.record.clone(),
+                part,
+                self.throttle.clone(),
+            ),
             self.record.clone(),
             part,
+            self.throttle.clone(),
         ));
         Ok(())
     }
@@ -1293,6 +1327,7 @@ async fn open_at(temporary: &Path, from: u64) -> Result<File, String> {
 
 /// One stream. If its connection drops while others are still receiving, it fetches the rest of its own
 /// part again without disturbing them. When none are, the whole download waits and retries instead.
+#[allow(clippy::too_many_arguments)]
 async fn stream(
     client: reqwest::Client,
     url: reqwest::Url,
@@ -1301,6 +1336,7 @@ async fn stream(
     first: impl std::future::Future<Output = Result<(), Error>>,
     record: Shared,
     part: usize,
+    throttle: Arc<Throttle>,
 ) -> Result<(), Error> {
     let mut outcome = first.await;
     drop(counted);
@@ -1340,7 +1376,17 @@ async fn stream(
         }
         let file = open_at(&temporary, from).await?;
         let _counted = Counted::new(&live);
-        outcome = receive(response, file, Some(end - from), None, record.clone(), part).await;
+        let throttle = throttle.clone();
+        outcome = receive(
+            response,
+            file,
+            Some(end - from),
+            None,
+            record.clone(),
+            part,
+            throttle,
+        )
+        .await;
         if record.lock().unwrap().parts[part].done > done {
             tries = 0;
         }
@@ -1545,6 +1591,7 @@ async fn receive(
     mut rest: Option<oneshot::Receiver<u64>>,
     record: Shared,
     part: usize,
+    throttle: Arc<Throttle>,
 ) -> Result<(), Error> {
     let lost = || Error::Lost(LOST.to_string());
     let mut left = length.unwrap_or(u64::MAX);
@@ -1565,7 +1612,11 @@ async fn receive(
                 None => break,
             }
         }
-        let take = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let take = piece
+            .len()
+            .min(usize::try_from(left).unwrap_or(usize::MAX))
+            .min(throttle.piece());
+        throttle.take(take).await;
         file.write_all(&piece.split_to(take)).await.map_err(save_error)?;
         // Tokio writes in the background: only flushed bytes may be counted, or saved progress could
         // claim data that isn't in the file. It also surfaces the write's error.

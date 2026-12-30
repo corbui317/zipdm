@@ -521,7 +521,7 @@ function appendLinks(links: string[]) {
 }
 
 async function openAdd(copied?: string[]) {
-  if (adder.open || dialog.open || panel.open) return;
+  if (adder.open || dialog.open || panel.open || speed.open) return;
   linkBox.value = status.textContent = "";
   readLinks();
   folderText.textContent = folder = "";
@@ -601,6 +601,43 @@ adder.querySelector("#change-folder")!.addEventListener("click", async () => {
   if (chosen) folderText.textContent = folder = chosen;
 });
 
+const speed = document.querySelector<HTMLDialogElement>("#speed")!;
+const speedOn = document.querySelector<HTMLInputElement>("#speed-on")!;
+const speedKb = document.querySelector<HTMLInputElement>("#speed-kb")!;
+// As the engine last had it.
+let limitOn = false;
+let limitKb = 0;
+
+// The button says what the limit is, so it can be seen without opening the dialog.
+function showSpeedLimit() {
+  document.querySelector("#speed-limit span")!.textContent = limitOn ? `Speed limit: ${limitKb} KB/s` : "Speed limit";
+}
+
+function openSpeedLimit() {
+  if (speed.open) return;
+  speedOn.checked = limitOn;
+  speedKb.valueAsNumber = limitKb;
+  speed.returnValue = "";
+  speed.showModal();
+}
+
+// Not a submit button, so that Enter means OK.
+speed.querySelector('button[type="button"]')!.addEventListener("click", () => speed.close());
+
+speed.addEventListener("close", async () => {
+  if (speed.returnValue !== "ok") return;
+  error.textContent = "";
+  // On or off even if it couldn't be saved.
+  // An emptied box keeps the number it had.
+  [limitOn, limitKb] = [speedOn.checked, speedKb.valueAsNumber || limitKb];
+  showSpeedLimit();
+  try {
+    await __TAURI__.core.invoke("set_speed_limit", { on: limitOn, kb: limitKb });
+  } catch (refused) {
+    error.textContent = String(refused);
+  }
+});
+
 // One entry for each button and menu item.
 const actions = {
   "add-url": { label: "Add URL", can: () => true, run: () => openAdd() },
@@ -611,6 +648,7 @@ const actions = {
   "stop-all": { label: "Stop all", can: () => [...rows].some(queueStopped ? isRunning : canStop), run: stopQueue },
   "start-queue": { label: "Start queue", can: () => queueStopped, run: () => setQueue(false) },
   "stop-queue": { label: "Stop queue", can: () => !queueStopped, run: stopQueue },
+  "speed-limit": { label: "Speed limit", can: () => true, run: openSpeedLimit },
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
   details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
@@ -821,7 +859,7 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
 await __TAURI__.event.listen<number[]>("reveal", ({ payload }) => {
   const found = payload.flatMap((id) => rows.get(id)?.tr ?? []);
   // A question on screen is about the rows already selected.
-  if (!found.length || dialog.open || adder.open) return;
+  if (!found.length || dialog.open || adder.open || speed.open) return;
   if (panel.open) panel.close();
   anchor = found[0];
   for (const tr of allRows()) tr.setAttribute("aria-selected", String(found.includes(tr)));
@@ -843,6 +881,8 @@ notify.addEventListener("change", async () => {
 });
 
 [queueStopped, limit.valueAsNumber] = await __TAURI__.core.invoke<[boolean, number]>("queue", {});
+[limitOn, limitKb] = await __TAURI__.core.invoke<[boolean, number]>("speed_limit", {});
+showSpeedLimit();
 refresh();
 await __TAURI__.core.invoke("restore", {});
 
@@ -861,7 +901,7 @@ const watching = document.querySelector<HTMLInputElement>("#watch")!;
 await __TAURI__.event.listen<string>("copied", async ({ payload }) => {
   const links = linksIn(payload);
   // Copying from the details panel, or while a question is up, isn't asking to add.
-  if (dialog.open || panel.open || adding) return;
+  if (dialog.open || panel.open || speed.open || adding) return;
   const there = adder.open ? linksIn(linkBox.value) : [];
   const fresh = links.filter((link) => !there.includes(link));
   // Only come forward for something to show.

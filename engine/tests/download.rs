@@ -1989,6 +1989,52 @@ async fn add_now_starts_although_the_queue_is_stopped() {
 }
 
 #[tokio::test]
+async fn the_speed_limit_is_shared_by_all_downloads_and_streams() {
+    let data = content(100_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(data.clone()).parts(Parts::Honest))]).await;
+    let folder = Folder::new("limit-shared");
+    let (engine, mut events) = folder.engine();
+    engine.set_speed_limit(true, 100).unwrap();
+    let began = std::time::Instant::now();
+    for _ in 0..2 {
+        engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    }
+    for _ in 0..2 {
+        until(&mut events, finished).await;
+    }
+    // 200,000 bytes at 100 KB a second is 1.95 s. The upper bound leaves room for a slow runner.
+    let took = began.elapsed();
+    assert!(took > Duration::from_millis(1700), "too fast: {took:?}");
+    assert!(took < Duration::from_secs(9), "too slow: {took:?}");
+    assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), data);
+}
+
+#[tokio::test]
+async fn the_speed_limit_can_be_turned_off_while_a_download_runs() {
+    let data = content(100_000);
+    let server = Server::start(vec![("/a.bin", Reply::ok(data.clone()).parts(Parts::Honest))]).await;
+    let folder = Folder::new("limit-off");
+    let (engine, mut events) = folder.engine();
+    // At this rate it would take 100 seconds, and `next` gives up after 10.
+    engine.set_speed_limit(true, 1).unwrap();
+    engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 0).await;
+    engine.set_speed_limit(false, 1).unwrap();
+    until(&mut events, finished).await;
+    assert_eq!(std::fs::read(folder.0.join("a.bin")).unwrap(), data);
+}
+
+#[tokio::test]
+async fn the_speed_limit_survives_a_restart() {
+    let folder = Folder::new("limit-kept");
+    let (engine, events) = folder.engine();
+    assert_eq!(engine.speed_limit(), (false, 1024));
+    engine.set_speed_limit(true, 300).unwrap();
+    quit(engine, events).await;
+    assert_eq!(folder.engine().0.speed_limit(), (true, 300));
+}
+
+#[tokio::test]
 async fn a_server_that_sends_only_from_the_start_is_found_out_and_cant_be_resumed() {
     let body = content(100_000);
     let server = Server::start(vec![("/a.bin", Reply::ok(body.clone()).parts(Parts::Ignored))]).await;

@@ -154,6 +154,17 @@ fn set_limit(limit: usize, engine: State<Engine>) -> Result<(), String> {
     engine.set_limit(limit)
 }
 
+/// Whether the speed limit is on, and its KB a second.
+#[tauri::command]
+fn speed_limit(engine: State<Engine>) -> (bool, u64) {
+    engine.speed_limit()
+}
+
+#[tauri::command]
+fn set_speed_limit(on: bool, kb: u64, engine: State<Engine>) -> Result<(), String> {
+    engine.set_speed_limit(on, kb)
+}
+
 /// Moves a finished file to the Recycle Bin or Trash. False when it is no longer there.
 #[tauri::command]
 async fn trash(id: u64, engine: State<'_, Engine>) -> Result<bool, String> {
@@ -307,6 +318,8 @@ fn main() {
             start_queue,
             stop_queue,
             set_limit,
+            speed_limit,
+            set_speed_limit,
             open_file,
             show_in_folder,
             notifications,
