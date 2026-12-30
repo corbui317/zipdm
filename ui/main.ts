@@ -724,6 +724,7 @@ async function addLinks(now: boolean) {
       }
     }
     let added = 0;
+    let newest: Element | undefined;
     const refusals: string[] = [];
     for (const link of links) {
       try {
@@ -734,8 +735,7 @@ async function addLinks(now: boolean) {
         // One that fails before the server answers is never "started".
         made.link ||= link;
         made.location ||= into;
-        // It joins the end of the queue, which may be out of sight.
-        made.tr.scrollIntoView({ block: "nearest" });
+        newest = made.tr;
         added++;
       } catch (refused) {
         refusals.push(String(refused));
@@ -748,6 +748,8 @@ async function addLinks(now: boolean) {
     adder.close();
     error.textContent = refusals.join(" ");
     status.textContent = `${added} ${added === 1 ? "link" : "links"} added${skipped ? `, ${skipped} already listed` : ""}`;
+    // It joins the end of the queue, which may be out of sight. After the message, so that doesn't cover it.
+    newest?.scrollIntoView({ block: "nearest" });
   } catch (refused) {
     addError.textContent = String(refused);
   } finally {

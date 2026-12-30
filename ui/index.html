@@ -8,11 +8,6 @@
     <script type="module" src="main.js"></script>
   </head>
   <body>
-    <div id="update" hidden>
-      <p role="status"></p>
-      <button type="button" id="install">Install and restart</button>
-      <button type="button" id="later">Later</button>
-    </div>
     <div id="settings">
       <label>Streams <input id="streams" type="number" min="1" max="32" value="8" required /></label>
       <label>Files at once <input id="limit" type="number" min="1" max="32" value="3" /></label>
@@ -20,8 +15,6 @@
       <label><input id="watch" type="checkbox" /> Watch the clipboard for links</label>
       <button type="button" id="edit-sorting" aria-haspopup="dialog">Sorting…</button>
     </div>
-    <p id="error" role="alert"></p>
-    <p id="status" role="status"></p>
     <div id="announce" role="log"></div>
     <div role="toolbar" aria-label="Download actions">
       <button type="button" id="add-url"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 2h2v5h5v2H9v5H7V9H2V7h5z" /></svg>Add URL</button>
@@ -67,6 +60,16 @@
           <tbody></tbody>
         </table>
       </div>
+    </div>
+    <!-- Below the list, so a message never moves the buttons or rows. -->
+    <div id="messages">
+      <div id="update" hidden>
+        <p role="status"></p>
+        <button type="button" id="install">Install and restart</button>
+        <button type="button" id="later">Later</button>
+      </div>
+      <p id="error" role="alert"></p>
+      <p id="status" role="status"></p>
     </div>
     <dialog id="sorting" aria-labelledby="sorting-title">
       <form method="dialog">
