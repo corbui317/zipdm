@@ -28,3 +28,10 @@ export function move<T>(order: T[], dragged: Set<T>, target: T, after: boolean) 
   rest.splice(rest.indexOf(target) + Number(after), 0, ...order.filter((row) => dragged.has(row)));
   return rest;
 }
+
+// `all` with the rows that are in `shown` rearranged as they are there, and the rest where they were.
+export function refill<T>(all: T[], shown: T[]) {
+  const moving = new Set(shown);
+  let next = 0;
+  return all.map((row) => (moving.has(row) ? shown[next++] : row));
+}

@@ -9,6 +9,7 @@ type Download = { id: number } & (
   | { type: "retrying"; message: string }
   | { type: "removed" }
   | { type: "changed" }
+  | { type: "expired" }
   | { type: "failed"; message: string; resumable: boolean }
 );
 
@@ -27,8 +28,8 @@ type NativeMenu = {
   popup(at: object): Promise<void>;
 };
 
-import { move, pick as picked, step } from "./select.js";
-import { kindOf, type Kind } from "./filetype.js";
+import { move, pick as picked, refill, step } from "./select.js";
+import { kinds, kindOf, type Category, type Kind } from "./filetype.js";
 import { linksIn } from "./links.js";
 
 // One 16x16 path per file type, mostly a page with a mark on it.
@@ -74,6 +75,8 @@ type Row = {
   left: HTMLElement;
   added: HTMLElement;
   status: Status;
+  // Needs attention because the link is dead, so starting over would only lose what it has.
+  expired: boolean;
   // Not finished yet, so it can be resumed or has a partial file to delete.
   unfinished: boolean;
   // Null until the server has answered.
@@ -123,6 +126,7 @@ function row(id: number) {
       left: cells[5],
       added: cells[6],
       status: "Downloading",
+      expired: false,
       unfinished: true,
       resumable: null,
       downloaded: 0,
@@ -142,7 +146,7 @@ function row(id: number) {
     tr.setAttribute("aria-selected", "false");
     // In queue order, though saved downloads report back in any order.
     tr.dataset.id = String(id);
-    table.insertBefore(tr, allRows().find((other) => place(Number(other.dataset.id)) > place(id)) ?? null);
+    table.insertBefore(tr, Array.from(table.rows).find((other) => place(Number(other.dataset.id)) > place(id)) ?? null);
     rows.set(id, made);
     setName(made, "");
     setStatus(made, "Downloading");
@@ -151,9 +155,21 @@ function row(id: number) {
   return found;
 }
 
+// The engine's sorting rules, and the category the sidebar shows; "" for all.
+let rules: Category[] = [];
+let category: Kind | "" = "";
+
 function setName(row: Row, name: string) {
   row.name.textContent = name;
-  row.icon.setAttribute("d", icons[kindOf(name)]);
+  file(row);
+}
+
+// Its icon, and whether the chosen category shows it. A hidden row is never left selected.
+function file(row: Row) {
+  const kind = kindOf(row.name.textContent ?? "", rules);
+  row.icon.setAttribute("d", icons[kind]);
+  row.tr.hidden = category !== "" && kind !== category;
+  if (row.tr.hidden) row.tr.setAttribute("aria-selected", "false");
 }
 
 function setStatus(row: Row, status: Status, detail = "") {
@@ -180,7 +196,8 @@ function lose(row: Row) {
 // The row Shift extends from.
 let anchor: HTMLTableRowElement | null = null;
 
-const allRows = () => Array.from(table.rows);
+// The rows the chosen category shows.
+const allRows = () => Array.from(table.rows).filter((tr) => !tr.hidden);
 const isSelected = (tr: Element) => tr.getAttribute("aria-selected") === "true";
 const selected = () => [...rows].filter(([, row]) => isSelected(row.tr));
 
@@ -243,13 +260,15 @@ table.addEventListener("keydown", (event) => {
   event.preventDefault();
 });
 
+// `next` is the shown rows in their new order. Ones the sidebar hides keep their places.
 function arrange(next: HTMLTableRowElement[]) {
   if (!differs(next)) return;
   // Moving a row takes focus from it.
   const focused = document.activeElement as HTMLElement;
-  table.append(...next);
+  const all = refill(Array.from(table.rows), next);
+  table.append(...all);
   focused.focus();
-  queueOrder = next.map((tr) => Number(tr.dataset.id));
+  queueOrder = all.map((tr) => Number(tr.dataset.id));
   error.textContent = "";
   __TAURI__.core.invoke("reorder", { ids: queueOrder }).catch((refused) => (error.textContent = String(refused)));
   refresh();
@@ -361,7 +380,12 @@ const names = (list: [number, Row][]) =>
 const isRunning = ([, row]: [number, Row]) => row.status === "Downloading" || row.status === "Retrying";
 const canStop = (entry: [number, Row]) => isRunning(entry) || entry[1].status === "Queued";
 const canResume = (entry: [number, Row]) => entry[1].unfinished && !isRunning(entry);
-const canStartOver = ([, row]: [number, Row]) => row.status === "Needs attention";
+const needsAttention = ([, row]: [number, Row]) => row.status === "Needs attention";
+const canStartOver = (entry: [number, Row]) => needsAttention(entry) && !entry[1].expired;
+// Any stopped one, so that a bad link can be replaced without losing what has downloaded.
+const takesLink = (entry: [number, Row]) =>
+  entry[1].unfinished && (needsAttention(entry) || entry[1].status === "Stopped" || entry[1].status === "Failed");
+const canRelink = () => selected().length === 1 && selected().some(takesLink);
 
 const losesProgress = ([, row]: [number, Row]) => !row.resumable && row.downloaded > 0;
 
@@ -422,6 +446,34 @@ function startOver() {
   }
 }
 
+const relink = document.querySelector<HTMLDialogElement>("#relink")!;
+const freshLink = relink.querySelector("input")!;
+// The download the new link is for.
+let relinking: number | undefined;
+
+function openNewLink() {
+  if (!canRelink() || relink.open) return;
+  const [id, row] = selected()[0];
+  relinking = id;
+  relink.querySelector("p")!.textContent = `For ${row.name.textContent}`;
+  freshLink.value = "";
+  relink.returnValue = "";
+  relink.showModal();
+}
+
+// Not a submit button, so that Enter means Continue.
+relink.querySelector('button[type="button"]')!.addEventListener("click", () => relink.close());
+
+relink.addEventListener("close", async () => {
+  if (relink.returnValue !== "ok") return;
+  error.textContent = "";
+  try {
+    await __TAURI__.core.invoke("set_link", { id: relinking, link: freshLink.value });
+  } catch (refused) {
+    error.textContent = String(refused);
+  }
+});
+
 const panel = document.querySelector<HTMLDialogElement>("#panel")!;
 const facts = Array.from(panel.querySelectorAll("dd"));
 const streamList = panel.querySelector("ol")!;
@@ -481,7 +533,9 @@ function drop(id: number) {
   const row = rows.get(id);
   if (!row) return;
   // Keyboard users stay in the table, on the neighbouring row.
-  const next = row.tr.nextElementSibling ?? row.tr.previousElementSibling;
+  const order = allRows();
+  const at = order.indexOf(row.tr);
+  const next = order[at + 1] ?? order[at - 1];
   // First, so focus is back on the row before it is checked.
   if (id === shown) panel.close();
   const focused = row.tr.contains(document.activeElement);
@@ -492,7 +546,7 @@ function drop(id: number) {
   }
   row.tr.remove();
   rows.delete(id);
-  if (focused) (next as HTMLElement | null)?.focus();
+  if (focused) next?.focus();
   refresh();
 }
 
@@ -567,6 +621,8 @@ const addNow = adder.querySelector<HTMLButtonElement>("#add-now")!;
 const status = document.querySelector("#status")!;
 
 let folder = "";
+// Picked for these links, so they aren't sorted by type.
+let chosenFolder = false;
 // The link the window has asked the server about.
 let probed = "";
 let probeSoon: number | undefined;
@@ -625,14 +681,15 @@ function appendLinks(links: string[]) {
 }
 
 async function openAdd(copied?: string[]) {
-  if (adder.open || dialog.open || panel.open || speed.open) return;
+  if (adder.open || dialog.open || panel.open || speed.open || relink.open) return;
   linkBox.value = status.textContent = "";
   readLinks();
   folderText.textContent = folder = "";
+  chosenFolder = false;
   adder.showModal();
   try {
     folder = await __TAURI__.core.invoke<string>("downloads_folder", {});
-    folderText.textContent = folder;
+    folderText.textContent = `${folder}, sorted by type`;
     offerLinks(copied ?? linksIn(await __TAURI__.core.invoke<string>("clipboard", {})));
   } catch (refused) {
     addError.textContent = String(refused);
@@ -648,6 +705,7 @@ async function addLinks(now: boolean) {
   }
   // As they are now, whatever changes while the links are being added.
   const into = folder;
+  const sort = !chosenFolder;
   const count = streams.valueAsNumber;
   adding = true;
   try {
@@ -669,10 +727,10 @@ async function addLinks(now: boolean) {
     const refusals: string[] = [];
     for (const link of links) {
       try {
-        const args = { link, folder: into, now, streams: count };
+        const args = { link, folder: into, sort, now, streams: count };
         const id = await __TAURI__.core.invoke<number>("add", args);
         const made = row(id);
-        made.name.textContent ||= link;
+        if (!made.name.textContent) setName(made, link);
         // One that fails before the server answers is never "started".
         made.link ||= link;
         made.location ||= into;
@@ -704,7 +762,9 @@ adder.addEventListener("cancel", (event) => adding && event.preventDefault());
 adder.querySelector("#cancel-add")!.addEventListener("click", () => adding || adder.close());
 adder.querySelector("#change-folder")!.addEventListener("click", async () => {
   const chosen = await __TAURI__.core.invoke<string | null>("pick_folder", { current: folder });
-  if (chosen) folderText.textContent = folder = chosen;
+  if (!chosen) return;
+  folderText.textContent = folder = chosen;
+  chosenFolder = true;
 });
 
 const speed = document.querySelector<HTMLDialogElement>("#speed")!;
@@ -744,6 +804,76 @@ speed.addEventListener("close", async () => {
   }
 });
 
+const categories = Array.from(document.querySelectorAll<HTMLButtonElement>("#list nav button"));
+
+function showCategory(kind: Kind | "") {
+  category = kind;
+  for (const button of categories) button.setAttribute("aria-pressed", String(button.dataset.kind === kind));
+  for (const row of rows.values()) file(row);
+  anchor = null;
+  refresh();
+}
+
+for (const button of categories) {
+  button.addEventListener("click", () => showCategory(button.dataset.kind as Kind | ""));
+}
+
+const sorting = document.querySelector<HTMLDialogElement>("#sorting")!;
+const sortingError = sorting.querySelector("#sorting-error")!;
+// A folder and its types for each category, in the engine's order.
+const ruleFields = kinds.map((kind) => {
+  const set = sorting.querySelector("#rules")!.appendChild(document.createElement("fieldset"));
+  const name = categories.find((button) => button.dataset.kind === kind)!.textContent!;
+  set.appendChild(document.createElement("legend")).textContent = name;
+  const field = (text: string) => {
+    const label = set.appendChild(document.createElement("label"));
+    label.append(`${text} `);
+    return label.appendChild(document.createElement("input"));
+  };
+  const folderField = field("Folder");
+  const choose = document.createElement("button");
+  choose.type = "button";
+  choose.textContent = "Choose…";
+  choose.setAttribute("aria-label", `Choose the ${name} folder`);
+  folderField.after(choose);
+  choose.addEventListener("click", async () => {
+    const current = folderField.value;
+    const chosen = await __TAURI__.core.invoke<string | null>("pick_folder", { current });
+    if (chosen) folderField.value = chosen;
+  });
+  const extensions = field("Types");
+  // Takes whatever the others don't.
+  if (kind === "other") extensions.parentElement!.hidden = true;
+  return { folder: folderField, extensions };
+});
+
+document.querySelector("#edit-sorting")!.addEventListener("click", () => {
+  ruleFields.forEach((fields, i) => {
+    fields.folder.value = rules[i].folder;
+    fields.extensions.value = rules[i].extensions;
+  });
+  sortingError.textContent = "";
+  sorting.showModal();
+});
+
+sorting.querySelector('button[value="cancel"]')!.addEventListener("click", () => sorting.close());
+
+sorting.querySelector("form")!.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  sortingError.textContent = "";
+  const edited = ruleFields.map((fields) => ({ folder: fields.folder.value, extensions: fields.extensions.value }));
+  try {
+    await __TAURI__.core.invoke("set_sorting", { rules: edited });
+    sorting.close();
+  } catch (refused) {
+    sortingError.textContent = String(refused);
+  }
+  // As the engine tidied them, which also applies when they couldn't be saved.
+  rules = await __TAURI__.core.invoke<Category[]>("sorting", {});
+  for (const row of rows.values()) file(row);
+  refresh();
+});
+
 // One entry for each button and menu item.
 const actions = {
   "add-url": { label: "Add URL", can: () => true, run: () => openAdd() },
@@ -758,6 +888,7 @@ const actions = {
   "start-over": { label: "Start over", can: () => selected().some(canStartOver), run: startOver },
   "move-up": { label: "Move up", can: () => canMove(-1), run: () => moveSelected(-1) },
   "move-down": { label: "Move down", can: () => canMove(1), run: () => moveSelected(1) },
+  "new-link": { label: "New link", can: canRelink, run: openNewLink },
   delete: { label: "Delete", can: () => selected().length > 0, run: remove },
   details: { label: "Details", can: () => selected().length === 1, run: () => selected().slice(0, 1).forEach(([, row]) => openDetails(row.tr)) },
   "clear-finished": { label: "Clear finished", can: () => [...rows].some(isFinished), run: clearFinished },
@@ -933,9 +1064,17 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
     current.lastError = payload.message;
     setStatus(current, "Retrying");
   } else if (payload.type === "changed") {
-    const why = "the file on the server has changed";
+    const why = "the link now gives a different file";
+    current.expired = false;
     current.lastError = why;
-    setStatus(current, "Needs attention", `${why}. Start over or Delete, which both remove what has downloaded. Resume checks again.`);
+    setStatus(current, "Needs attention", `${why}. Start over or Delete, which both remove what has downloaded. Resume checks again, or give a New link.`);
+    announce(`${name.textContent}: needs attention, ${why}`);
+  } else if (payload.type === "expired") {
+    if (!current.resumable) lose(current);
+    const why = "the link has expired or was refused";
+    current.expired = true;
+    current.lastError = why;
+    setStatus(current, "Needs attention", `${why}. Give it a New link to carry on. Resume tries this one again.`);
     announce(`${name.textContent}: needs attention, ${why}`);
   } else if (payload.type === "finished") {
     current.unfinished = false;
@@ -969,8 +1108,9 @@ await __TAURI__.event.listen<Download>("download", ({ payload }) => {
 await __TAURI__.event.listen<number[]>("reveal", ({ payload }) => {
   const found = payload.flatMap((id) => rows.get(id)?.tr ?? []);
   // A question on screen is about the rows already selected.
-  if (!found.length || dialog.open || adder.open || speed.open) return;
+  if (!found.length || dialog.open || adder.open || speed.open || relink.open) return;
   if (panel.open) panel.close();
+  if (found.some((tr) => tr.hidden)) showCategory("");
   anchor = found[0];
   for (const tr of allRows()) tr.setAttribute("aria-selected", String(found.includes(tr)));
   found[0].scrollIntoView({ block: "nearest" });
@@ -992,6 +1132,7 @@ notify.addEventListener("change", async () => {
 
 [queueStopped, limit.valueAsNumber] = await __TAURI__.core.invoke<[boolean, number]>("queue", {});
 [limitOn, limitKb] = await __TAURI__.core.invoke<[boolean, number]>("speed_limit", {});
+rules = await __TAURI__.core.invoke<Category[]>("sorting", {});
 showSpeedLimit();
 refresh();
 await __TAURI__.core.invoke("restore", {});
@@ -1011,7 +1152,7 @@ const watching = document.querySelector<HTMLInputElement>("#watch")!;
 await __TAURI__.event.listen<string>("copied", async ({ payload }) => {
   const links = linksIn(payload);
   // Copying from the details panel, or while a question is up, isn't asking to add.
-  if (dialog.open || panel.open || speed.open || adding) return;
+  if (dialog.open || panel.open || speed.open || relink.open || sorting.open || adding) return;
   const there = adder.open ? linksIn(linkBox.value) : [];
   const fresh = links.filter((link) => !there.includes(link));
   // Only come forward for something to show.

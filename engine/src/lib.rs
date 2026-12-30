@@ -4,15 +4,18 @@ mod checksum;
 mod name;
 mod queue;
 mod record;
+mod sort;
 mod throttle;
 
 pub use checksum::verify;
+pub use sort::{Category, Rules};
 
 use bytes::Bytes;
 use queue::{Queue, Slot};
 use record::{Part, Record, Shared};
 use reqwest::{header, Response, StatusCode};
 
+use sort::Sorting;
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -76,6 +79,10 @@ pub enum Event {
     Changed {
         id: u64,
     },
+    /// The server refuses the link. What was downloaded is kept until `set_link` or `remove`.
+    Expired {
+        id: u64,
+    },
     Finished {
         id: u64,
         path: PathBuf,
@@ -101,6 +108,7 @@ enum Command {
     /// Save and stop, because zipdm is quitting.
     Close,
     StartOver,
+    NewLink(String),
     /// Say again what this download is, for an interface that has just started listening.
     Show,
 }
@@ -112,6 +120,7 @@ pub struct Engine {
     next_id: AtomicU64,
     queue: Arc<Queue>,
     throttle: Arc<Throttle>,
+    sorting: Arc<Sorting>,
     streams: AtomicUsize,
     downloads: Mutex<HashMap<u64, mpsc::UnboundedSender<Command>>>,
     /// Held so that a second zipdm can't write to the same downloads.
@@ -157,6 +166,7 @@ impl Engine {
                 &record::ids(&state).collect(),
             )),
             throttle: Arc::new(Throttle::load(state.join("speed.settings"))),
+            sorting: Arc::new(Sorting::load(state.join("sort.settings"))),
             state,
             streams: AtomicUsize::new(8),
             downloads: Mutex::default(),
@@ -222,6 +232,16 @@ impl Engine {
         self.throttle.set(on, kb).map_err(save_error)
     }
 
+    /// Which folder each type of file goes to.
+    pub fn sorting(&self) -> Rules {
+        self.sorting.get()
+    }
+
+    /// Changes where files go. One already saving into a folder stays there unless it has to start over.
+    pub fn set_sorting(&self, rules: Rules) -> Result<(), String> {
+        self.sorting.set(rules)
+    }
+
     /// How many connections each download added from now on uses, from 1 to 32.
     pub fn set_streams(&self, streams: usize) {
         self.streams.store(streams.clamp(1, 32), Ordering::Relaxed);
@@ -230,12 +250,17 @@ impl Engine {
     /// Starts downloading `link` into `folder`. Must be called inside a Tokio runtime.
     /// A refused link is returned as the error; anything later arrives as an [`Event`].
     pub fn add(&self, link: &str, folder: PathBuf) -> Result<u64, String> {
-        self.insert(link, folder, false)
+        self.insert(link, folder, None, false)
     }
 
     /// As [`Engine::add`], but starts straight away, even past the limit or with the queue stopped.
     pub fn add_now(&self, link: &str, folder: PathBuf) -> Result<u64, String> {
-        self.insert(link, folder, true)
+        self.insert(link, folder, None, true)
+    }
+
+    /// As [`Engine::add`], or `add_now` if `now`, but into the folder for the file's type in `downloads`.
+    pub fn add_sorted(&self, link: &str, downloads: PathBuf, now: bool) -> Result<u64, String> {
+        self.insert(link, downloads.clone(), Some(downloads), now)
     }
 
     /// The name and size the server gives for `link`, without downloading it.
@@ -246,7 +271,12 @@ impl Engine {
                 name::from_response(&response),
                 ranged.or(response.content_length()),
             )),
-            Err(Error::Lost(message) | Error::Failed(message)) => Err(message),
+            Err(
+                Error::Lost(message)
+                | Error::Expired(message)
+                | Error::Failed(message)
+                | Error::Blocked(message),
+            ) => Err(message),
             Err(Error::Changed) => Err(LOST.to_string()),
         }
     }
@@ -263,13 +293,20 @@ impl Engine {
             .collect()
     }
 
-    fn insert(&self, link: &str, folder: PathBuf, now: bool) -> Result<u64, String> {
+    fn insert(
+        &self,
+        link: &str,
+        folder: PathBuf,
+        sort_in: Option<PathBuf>,
+        now: bool,
+    ) -> Result<u64, String> {
         let link = link.trim();
         parse(link)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let record = Record {
             link: link.to_string(),
             folder,
+            sort_in,
             streams: self.streams.load(Ordering::Relaxed),
             paused: false,
             forced: now,
@@ -278,6 +315,8 @@ impl Engine {
             running: now,
             added: std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs()),
             changed: false,
+            expired: false,
+            unchecked: false,
             error: None,
             finished: None,
             name: None,
@@ -378,6 +417,15 @@ impl Engine {
         self.send(id, Command::StartOver);
     }
 
+    /// Gives a stopped download a fresh link and carries on, after the same check as `resume`: a
+    /// different file is `Changed`, and nothing is joined to what is kept.
+    pub fn set_link(&self, id: u64, link: &str) -> Result<(), String> {
+        let link = link.trim();
+        parse(link)?;
+        self.send(id, Command::NewLink(link.to_string()));
+        Ok(())
+    }
+
     fn send(&self, id: u64, command: Command) {
         if let Some(download) = self.downloads.lock().unwrap().get(&id) {
             let _ = download.send(command);
@@ -402,6 +450,7 @@ impl Engine {
             events: self.events.clone(),
             queue: self.queue.clone(),
             throttle: self.throttle.clone(),
+            sorting: self.sorting.clone(),
             path: record::path(&self.state, id),
             record: Arc::new(Mutex::new(record)),
         };
@@ -417,7 +466,11 @@ enum Error {
     Changed,
     /// The connection or the server let us down, so trying again may work.
     Lost(String),
+    /// The server refuses the link. Only a fresh one will do.
+    Expired(String),
     Failed(String),
+    /// The sorting folder can't be made. The link is kept, to try again once the rules are fixed.
+    Blocked(String),
 }
 
 impl From<String> for Error {
@@ -433,8 +486,14 @@ fn refused(status: StatusCode, message: String) -> Error {
             status,
             StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
         );
+    let expired = matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+    );
     if passing {
         Error::Lost(message)
+    } else if expired {
+        Error::Expired(message)
     } else {
         Error::Failed(message)
     }
@@ -481,10 +540,12 @@ enum End {
     Held,
     Removed,
     Changed,
+    Expired(String),
     /// The engine was dropped.
     Closed,
     Lost(String),
     Failed(String),
+    Blocked(String),
 }
 
 struct Download {
@@ -493,6 +554,7 @@ struct Download {
     events: mpsc::UnboundedSender<Event>,
     queue: Arc<Queue>,
     throttle: Arc<Throttle>,
+    sorting: Arc<Sorting>,
     /// Where the record is saved.
     path: PathBuf,
     record: Shared,
@@ -541,12 +603,33 @@ impl Download {
                         {
                             let mut record = self.record.lock().unwrap();
                             record.paused = false;
-                            retrying = record.changed;
+                            retrying = record.changed || record.expired;
                             record.changed = false;
+                            record.expired = false;
                         }
                         self.save().await;
                     }
                     Some(Command::Remove) if self.removed() => return,
+                    Some(Command::NewLink(link)) => {
+                        slot = Some(self.by_hand());
+                        queued = None;
+                        // Checked against what is kept before anything is joined to it.
+                        retrying = true;
+                        {
+                            let mut record = self.record.lock().unwrap();
+                            record.link = link;
+                            // Saved, so a stop or a restart before the server answers can't skip the check.
+                            record.unchecked = true;
+                            record.error = None;
+                            record.paused = false;
+                            record.changed = false;
+                            record.expired = false;
+                        }
+                        self.save().await;
+                        self.show();
+                    }
+                    // Not while the link is dead: it would only lose what is kept.
+                    Some(Command::StartOver) if self.record.lock().unwrap().expired => {}
                     Some(Command::StartOver) => match self.delete_partial() {
                         Ok(()) => {
                             slot = Some(self.by_hand());
@@ -634,8 +717,8 @@ impl Download {
                         self.announce();
                         queued = Some(self.emit_queued());
                     }
-                    // Only a stopped download is offered it.
-                    Some(Command::StartOver) => {}
+                    // Only a stopped download is offered these.
+                    Some(Command::StartOver | Command::NewLink(_)) => {}
                     Some(Command::Close) | None => return,
                 }
                 continue;
@@ -647,7 +730,13 @@ impl Download {
             };
             let end = match self.run(&mut commands, retrying).await {
                 // A new link that has never answered may be a typo, so that fails straight away.
-                End::Lost(message) if !(keep || self.record.lock().unwrap().name.is_some()) => {
+                End::Lost(message) | End::Expired(message)
+                    if !(keep || self.record.lock().unwrap().name.is_some()) =>
+                {
+                    End::Failed(message)
+                }
+                End::Blocked(message) => {
+                    keep = true;
                     End::Failed(message)
                 }
                 end => end,
@@ -716,6 +805,18 @@ impl Download {
                     drop(slot.take());
                     self.emit(Event::Changed { id });
                 }
+                End::Expired(message) => {
+                    keep = true;
+                    {
+                        let mut record = self.record.lock().unwrap();
+                        record.paused = true;
+                        record.expired = true;
+                        record.error = Some(message);
+                    }
+                    self.save().await;
+                    drop(slot.take());
+                    self.emit(Event::Expired { id });
+                }
                 End::Closed => return self.save().await,
                 // shortcut: one that can't resume starts over on every try, so a server that always cuts it
                 // short uses data until the user stops it; limit the tries if that happens in practice.
@@ -762,13 +863,14 @@ impl Download {
                                     self.emit_retrying();
                                     continue;
                                 }
-                                Some(Command::StartOver) => continue,
+                                Some(Command::StartOver | Command::NewLink(_)) => continue,
                                 Some(Command::Close) | None => return,
                             },
                         }
                         break;
                     }
                 }
+                End::Blocked(_) => unreachable!("turned into Failed above"),
                 End::Failed(message) => {
                     let resumable = {
                         let mut record = self.record.lock().unwrap();
@@ -802,7 +904,7 @@ impl Download {
             if let Some(temporary) = record.temporary.clone().filter(|_| record.name.is_some()) {
                 let length = match std::fs::metadata(&temporary) {
                     Ok(metadata) => Some(metadata.len()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && record.folder.is_dir() => {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && record.gone_for_good() => {
                         None
                     }
                     // An unplugged or offline drive: the data may well still be there.
@@ -857,14 +959,16 @@ impl Download {
                     Ok(()) => break,
                     Err(Error::Changed) => return End::Changed,
                     Err(Error::Lost(message)) => return End::Lost(message),
+                    Err(Error::Expired(message)) => return End::Expired(message),
                     Err(Error::Failed(message)) => return End::Failed(message),
+                    Err(Error::Blocked(message)) => return End::Blocked(message),
                 },
                 // Returning drops the transfer, which stops every stream.
                 command = commands.recv() => match command {
                     Some(Command::Pause) => return End::Paused,
                     Some(Command::Hold) => return End::Held,
                     Some(Command::Remove) => return End::Removed,
-                    Some(Command::Resume | Command::StartOver) => {}
+                    Some(Command::Resume | Command::StartOver | Command::NewLink(_)) => {}
                     Some(Command::Show) => {
                         self.show();
                         if retrying {
@@ -923,9 +1027,14 @@ impl Download {
     /// Downloads from the beginning.
     /// With `check`, a server offering a different file than before is `Changed`.
     async fn start(&self, check: bool) -> Result<(), Error> {
-        let (link, folder, streams) = {
+        let (link, mut folder, sort_in, streams) = {
             let record = self.record.lock().unwrap();
-            (record.link.clone(), record.folder.clone(), record.streams)
+            (
+                record.link.clone(),
+                record.folder.clone(),
+                record.sort_in.clone(),
+                record.streams,
+            )
         };
         let url = parse(&link)?;
         let client = &self.client;
@@ -945,10 +1054,19 @@ impl Download {
         {
             let mut record = self.record.lock().unwrap();
             let resized = record.total.is_some() && record.total != total;
-            if check && record.name.is_some() && (resized || record.version != version(&response)) {
+            if (check || record.unchecked)
+                && record.name.is_some()
+                && (resized || record.version != version(&response))
+            {
                 return Err(Error::Changed);
             }
             record.start_over();
+        }
+        // The type is only known now that the server has named the file.
+        if let Some(downloads) = sort_in {
+            folder = self.sorting.folder(&downloads, &name);
+            std::fs::create_dir_all(&folder).map_err(|error| Error::Blocked(save_error(error)))?;
+            self.record.lock().unwrap().folder = folder.clone();
         }
 
         // Made and recorded with no await between, so a pause can't leave a file nothing knows about.
@@ -1203,9 +1321,14 @@ impl Download {
 
     fn announce(&self) {
         self.show();
-        let (paused, changed, finished) = {
+        let (paused, changed, expired, finished) = {
             let record = self.record.lock().unwrap();
-            (record.paused, record.changed, record.finished.clone())
+            (
+                record.paused,
+                record.changed,
+                record.expired,
+                record.finished.clone(),
+            )
         };
         if let Some((path, marked)) = finished {
             self.emit(Event::Finished {
@@ -1216,6 +1339,8 @@ impl Download {
             });
         } else if changed {
             self.emit(Event::Changed { id: self.id });
+        } else if expired {
+            self.emit(Event::Expired { id: self.id });
         } else if paused {
             self.emit(Event::Paused { id: self.id });
         }

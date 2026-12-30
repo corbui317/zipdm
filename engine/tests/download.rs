@@ -417,10 +417,126 @@ async fn a_download_that_has_retried_is_never_thrown_away() {
         other => panic!("expected Started, got {other:?}"),
     }
 
-    until(&mut events, |e| {
-        matches!(e, Event::Failed { resumable: true, .. })
-    })
-    .await;
+    until(&mut events, expired).await;
+}
+
+fn expired(event: &Event) -> bool {
+    matches!(event, Event::Expired { .. })
+}
+
+fn changed(event: &Event) -> bool {
+    matches!(event, Event::Changed { .. })
+}
+
+/// Part way through, paused, and then `/a.bin` is refused.
+async fn expired_part_way(
+    folder: &Folder,
+    body: &[u8],
+    status: &'static str,
+) -> (Server, Engine, UnboundedReceiver<Event>, u64) {
+    let reply = Reply::ok(body.to_vec()).parts(Parts::Honest).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let (engine, mut events) = folder.engine();
+    engine.set_streams(1);
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 100_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    server.replace("/a.bin", Reply::status(status, Vec::new()));
+    engine.resume(id);
+    until(&mut events, expired).await;
+    (server, engine, events, id)
+}
+
+#[tokio::test]
+async fn an_expired_link_stops_and_a_fresh_one_continues_from_where_it_was() {
+    let body = content(400_000);
+    for status in ["401 Unauthorized", "403 Forbidden", "404 Not Found", "410 Gone"] {
+        let folder = Folder::new("expired");
+        let (server, engine, events, id) = expired_part_way(&folder, &body, status).await;
+        assert_eq!(engine.running(), 0);
+        let kept = std::fs::metadata(folder.0.join("a.bin.zipdm-part"))
+            .unwrap()
+            .len();
+        // Starting over would only lose what is kept, as the link is dead.
+        engine.start_over(id);
+        // Still asking after zipdm is reopened.
+        quit(engine, events).await;
+        let (engine, mut events) = folder.engine();
+        engine.restore();
+        until(&mut events, expired).await;
+        assert_eq!(
+            std::fs::metadata(folder.0.join("a.bin.zipdm-part"))
+                .unwrap()
+                .len(),
+            kept
+        );
+
+        server.replace("/b.bin", Reply::ok(body.clone()).parts(Parts::Honest));
+        let before = server.ranges().len();
+        engine.set_link(id, &server.url("/b.bin")).unwrap();
+        let seen = until(&mut events, finished).await;
+
+        assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body, "{status}");
+        let first = server.ranges()[before].clone();
+        assert!(!first.starts_with("bytes=0-"), "{status}: {first}");
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_link_to_a_different_file_is_refused_until_start_over() {
+    let body = content(400_000);
+    let other = content(500_000);
+    let folder = Folder::new("expired-other");
+    let (server, engine, mut events, id) = expired_part_way(&folder, &body, "403 Forbidden").await;
+    let partial = folder.0.join("a.bin.zipdm-part");
+    let kept = std::fs::read(&partial).unwrap();
+    server.replace("/b.bin", Reply::ok(other.clone()).parts(Parts::Honest));
+
+    engine.set_link(id, &server.url("/b.bin")).unwrap();
+    until(&mut events, changed).await;
+    assert_eq!(std::fs::read(&partial).unwrap(), kept);
+
+    engine.start_over(id);
+    let seen = until(&mut events, finished).await;
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), other);
+}
+
+/// Nothing is kept that could be joined, but it still mustn't take another file without asking.
+#[tokio::test]
+async fn a_stop_before_a_fresh_link_answers_doesnt_skip_the_check() {
+    let folder = Folder::new("expired-stopped");
+    let reply = Reply::ok(content(400_000)).slowly();
+    let server = Server::start(vec![("/a.bin", reply)]).await;
+    let (engine, mut events) = folder.engine();
+    let id = engine.add(&server.url("/a.bin"), folder.0.clone()).unwrap();
+    progress_past(&mut events, 50_000).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+    server.replace("/b.bin", Reply::ok(content(500_000)).slowly());
+
+    engine.set_link(id, &server.url("/b.bin")).unwrap();
+    engine.pause(id);
+    until(&mut events, paused).await;
+    engine.resume(id);
+    until(&mut events, changed).await;
+}
+
+#[tokio::test]
+async fn a_fresh_link_that_is_dead_too_keeps_the_data_and_asks_again() {
+    let body = content(400_000);
+    let folder = Folder::new("expired-twice");
+    let (server, engine, mut events, id) = expired_part_way(&folder, &body, "403 Forbidden").await;
+    assert!(engine.set_link(id, "ftp://nope").is_err());
+
+    engine.set_link(id, &server.url("/gone.bin")).unwrap();
+    until(&mut events, expired).await;
+    assert_eq!(folder.names(), ["a.bin.zipdm-part"]);
+
+    server.replace("/b.bin", Reply::ok(body.clone()).parts(Parts::Honest));
+    engine.set_link(id, &server.url("/b.bin")).unwrap();
+    let seen = until(&mut events, finished).await;
+    assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
 }
 
 #[tokio::test]
@@ -2141,4 +2257,140 @@ async fn a_resume_answered_with_the_whole_file_starts_over_instead_of_sticking()
     assert!(found_out, "{seen:?}");
     assert_eq!(std::fs::read(finished_path(&seen)).unwrap(), body);
     assert_eq!(folder.names(), ["a.bin"]);
+}
+
+#[tokio::test]
+async fn a_finished_file_is_sorted_by_type_and_an_unknown_type_goes_to_other() {
+    let server = Server::start(vec![
+        ("/Song.MP3", Reply::ok(content(10))),
+        ("/thing.xyz", Reply::ok(content(10))),
+    ])
+    .await;
+    let folder = Folder::new("sorted");
+    let (engine, mut events) = folder.engine();
+
+    for (link, expected) in [("/Song.MP3", "Music/Song.MP3"), ("/thing.xyz", "Other/thing.xyz")] {
+        engine
+            .add_sorted(&server.url(link), folder.0.clone(), false)
+            .unwrap();
+        assert_eq!(
+            finished_path(&until(&mut events, finished).await).to_path_buf(),
+            folder.0.join(expected)
+        );
+    }
+    assert_eq!(folder.names(), ["Music", "Other"]);
+}
+
+#[tokio::test]
+async fn edited_types_and_folders_are_kept_and_used() {
+    let server = Server::start(vec![("/a.xyz", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("sort-edited");
+    let elsewhere = Folder::new("sort-elsewhere");
+    {
+        let (engine, _events) = folder.engine();
+        let mut rules = engine.sorting();
+        rules[1].folder = elsewhere.0.join("films").display().to_string();
+        rules[1].extensions = " .XYZ, mkv ".into();
+        engine.set_sorting(rules).unwrap();
+    }
+
+    let (engine, mut events) = folder.engine();
+    assert_eq!(engine.sorting()[1].extensions, "xyz mkv");
+    engine
+        .add_sorted(&server.url("/a.xyz"), folder.0.clone(), false)
+        .unwrap();
+
+    assert_eq!(
+        finished_path(&until(&mut events, finished).await).to_path_buf(),
+        elsewhere.0.join("films").join("a.xyz")
+    );
+    let mut rules = engine.sorting();
+    rules[0].folder = "  ".into();
+    assert!(engine.set_sorting(rules).is_err());
+}
+
+#[tokio::test]
+async fn sorted_downloads_that_finish_together_never_share_a_name() {
+    let server = Server::start(vec![("/a.zip", Reply::ok(content(100_000)))]).await;
+    let folder = Folder::new("sort-clash");
+    let (engine, mut events) = folder.engine();
+
+    engine
+        .add_sorted(&server.url("/a.zip"), folder.0.clone(), false)
+        .unwrap();
+    engine
+        .add_sorted(&server.url("/a.zip"), folder.0.clone(), false)
+        .unwrap();
+    let mut paths = [
+        finished_path(&until(&mut events, finished).await).to_path_buf(),
+        finished_path(&until(&mut events, finished).await).to_path_buf(),
+    ];
+    paths.sort();
+
+    let compressed = folder.0.join("Compressed");
+    assert_eq!(paths, [compressed.join("a (1).zip"), compressed.join("a.zip")]);
+}
+
+#[tokio::test]
+async fn a_sorting_folder_that_cant_be_made_keeps_the_download() {
+    let server = Server::start(vec![("/src.tar.gz", Reply::ok(content(10)))]).await;
+    let folder = Folder::new("sort-blocked");
+    std::fs::write(
+        folder.0.join("Compressed"),
+        "a file, so no folder can have this name",
+    )
+    .unwrap();
+    let (engine, mut events) = folder.engine();
+    let mut rules = engine.sorting();
+    rules[4].extensions = "tar.gz".into();
+    engine.set_sorting(rules).unwrap();
+
+    let id = engine
+        .add_sorted(&server.url("/src.tar.gz"), folder.0.clone(), false)
+        .unwrap();
+    let seen = until(&mut events, |e| matches!(e, Event::Failed { .. })).await;
+    assert!(
+        matches!(seen.last(), Some(Event::Failed { resumable: true, .. })),
+        "{seen:?}"
+    );
+
+    std::fs::remove_file(folder.0.join("Compressed")).unwrap();
+    engine.resume(id);
+    let path = finished_path(&until(&mut events, finished).await).to_path_buf();
+    assert_eq!(path, folder.0.join("Compressed").join("src.tar.gz"));
+}
+
+#[tokio::test]
+async fn a_stopped_download_whose_sorting_folder_was_deleted_starts_again() {
+    let body = content(100_000);
+    let server = Server::start(vec![(
+        "/a.zip",
+        Reply::ok(body.clone()).hold_halfway(Arc::default()),
+    )])
+    .await;
+    let folder = Folder::new("sort-deleted");
+    let (engine, mut events) = folder.engine();
+    let id = engine
+        .add_sorted(&server.url("/a.zip"), folder.0.clone(), false)
+        .unwrap();
+    until(&mut events, |e| matches!(e, Event::Progress { .. })).await;
+    engine.pause(id);
+    until(&mut events, paused).await;
+
+    std::fs::remove_dir_all(folder.0.join("Compressed")).unwrap();
+    server.replace("/a.zip", Reply::ok(body.clone()));
+    engine.resume(id);
+
+    let path = finished_path(&until(&mut events, finished).await).to_path_buf();
+    assert_eq!(std::fs::read(path).unwrap(), body);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_folder_relative_to_a_drive_is_refused() {
+    let folder = Folder::new("sort-drive");
+    let (engine, _events) = folder.engine();
+    let mut rules = engine.sorting();
+    rules[0].folder = "C:Music".into();
+    assert!(engine.set_sorting(rules).is_err());
 }

@@ -1,7 +1,7 @@
 // Run after `npm run build:ui`.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { move, pick, step } from "./dist/select.js";
+import { move, pick, refill, step } from "./dist/select.js";
 
 const order = ["a", "b", "c", "d"];
 const after = (selected, anchor, target, shift, toggle) =>
@@ -29,4 +29,11 @@ test("dragged rows land together before or after the one dropped on", () => {
   assert.deepEqual(move(rows, new Set(["a", "c"]), "d", true), ["b", "d", "a", "c"]);
   assert.deepEqual(move(rows, new Set(["d"]), "a", false), ["d", "a", "b", "c"]);
   assert.deepEqual(move(rows, new Set(["b"]), "b", true), rows);
+});
+
+test("reordering a filtered list leaves the hidden rows where they were", () => {
+  const all = ["a", "x", "b", "y", "c"];
+  const shown = ["a", "b", "c"];
+  assert.deepEqual(refill(all, step(shown, new Set(["c"]), -1)), ["a", "x", "c", "y", "b"]);
+  assert.deepEqual(refill(all, move(shown, new Set(["c"]), "a", false)), ["c", "x", "a", "y", "b"]);
 });

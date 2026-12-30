@@ -13,6 +13,9 @@ pub type Shared = Arc<Mutex<Record>>;
 pub struct Record {
     pub link: String,
     pub folder: PathBuf,
+    /// The Downloads folder to sort into by type; `None` when the file goes straight into `folder`.
+    #[serde(default)]
+    pub sort_in: Option<PathBuf>,
     pub streams: usize,
     pub paused: bool,
     /// Started by hand, so it runs even while the queue is stopped.
@@ -30,6 +33,12 @@ pub struct Record {
     /// Stopped because the server has a different file now.
     #[serde(default)]
     pub changed: bool,
+    /// Stopped because the server refuses the link, until a fresh one is given.
+    #[serde(default)]
+    pub expired: bool,
+    /// Given a fresh link whose file hasn't been compared yet.
+    #[serde(default)]
+    pub unchecked: bool,
     #[serde(default)]
     pub error: Option<String>,
     /// Where the finished file went, and whether it could be marked as from the internet.
@@ -73,6 +82,18 @@ impl Record {
         self.parts.iter().map(|part| part.done).sum()
     }
 
+    /// Whether a missing partial file has really been deleted, rather than being on a drive that's away:
+    /// its folder is there, or was a sorting folder inside Downloads that has been deleted too.
+    pub fn gone_for_good(&self) -> bool {
+        let deleted = || {
+            let missing = std::fs::symlink_metadata(&self.folder)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let inside = |downloads: &PathBuf| downloads.is_dir() && self.folder.starts_with(downloads);
+            missing && self.sort_in.as_ref().is_some_and(inside)
+        };
+        self.folder.is_dir() || deleted()
+    }
+
     /// Forgets everything learned from the server, so the download starts over.
     pub fn start_over(&mut self) {
         if let Some(temporary) = self.temporary.take() {
@@ -80,6 +101,7 @@ impl Record {
         }
         self.name = None;
         self.complete = false;
+        self.unchecked = false;
         self.parts = Vec::new();
     }
 }
