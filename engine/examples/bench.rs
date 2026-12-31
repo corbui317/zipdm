@@ -24,6 +24,7 @@ async fn main() {
         match events.recv().await.expect("engine stopped") {
             Event::Finished { .. } => left -= 1,
             Event::Failed { message, .. } => panic!("{message}"),
+            Event::Retrying { .. } => eprintln!("zipdm lost the connection and is retrying"),
             _ => {}
         }
     }

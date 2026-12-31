@@ -24,6 +24,8 @@ const PUBLIC = process.env.PUBLIC_URLS === 'none' ? [] : (process.env.PUBLIC_URL
 ].join(' ')).split(' ');
 
 const data = randomBytes(500 * MB);
+// A local run gets ten minutes; a public one two, as a server may be slow to strangers.
+let allowed = 600_000;
 // The server's limits for the scenario being run: bytes a second for each connection and for all of them.
 let limit = {};
 let allFree = 0;
@@ -122,14 +124,14 @@ async function zipdm(folder, urls, streams = 8, atOnce = 3) {
   child.stdout.on('data', (chunk) => (out += chunk));
   try {
     const [code] = await within(once(child, 'close'));
-    if (code !== 0) throw new Error(`zipdm exited with ${code}`);
+    if (code !== 0) throw new Error(`exited with ${code}`);
     return Number(out);
   } finally {
     child.kill();
   }
 }
 
-async function within(promise, ms = 600_000) {
+async function within(promise, ms = allowed) {
   let timer;
   const late = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error('timed out')), ms)));
   try {
@@ -145,7 +147,9 @@ const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 async function timed(tool, urls, expected) {
   const folder = mkdtempSync(join(tmpdir(), 'zipdm-bench-'));
   try {
-    const seconds = await tool(folder, urls);
+    const seconds = await tool(folder, urls).catch((error) => {
+      throw new Error(`${tool === chrome ? 'Chrome' : 'zipdm'} ${error.message}`);
+    });
     const got = readdirSync(folder).filter((name) => name !== '.state')
       .map((name) => hash(readFileSync(join(folder, name)))).sort();
     if (expected.length === 0) expected.push(...got);
@@ -192,15 +196,6 @@ for (const [name, limits, size, count] of scenarios) {
   const [z, c] = await compare([zipdm, chrome], local(size, count), wanted(size, count));
   report(`| ${name} | ${z.toFixed(2)} | ${c.toFixed(2)} |`);
 }
-for (const url of PUBLIC) {
-  try {
-    const [z, c] = await compare([zipdm, chrome], [url]);
-    report(`| ${url} | ${z.toFixed(2)} | ${c.toFixed(2)} |`);
-  } catch (error) {
-    report(`| ${url} | not measured: ${error.message} | |`);
-  }
-}
-
 const sweep = async (title, values, run, rows) => {
   report(`\n| ${title} | ${values.join(' | ')} |\n| --- |${' --- |'.repeat(values.length)}`);
   for (const [name, limits, urls, expected] of rows) {
@@ -215,10 +210,27 @@ const sweep = async (title, values, run, rows) => {
   }
 };
 const rows = scenarios.slice(0, 3).map(([name, limits, size]) => [name, limits, local(size), wanted(size)]);
-await sweep('Streams per file', [1, 2, 4, 8, 16], (n) => (folder, urls) => zipdm(folder, urls, n),
-  [...rows, ...PUBLIC.map((url) => [url, {}, [url], []])]);
+const streams = (n) => (folder, urls) => zipdm(folder, urls, n);
+await sweep('Streams per file', [1, 2, 4, 8, 16], streams, rows);
 // Slow connections on a fast line, so that one file at a time leaves most of the line idle.
 await sweep('Files at once', [1, 3, 6], (n) => (folder, urls) => zipdm(folder, urls, 8, n),
   [['6 × 20 MB, 1 MB/s per connection, 40 MB/s line', { each: MB, all: 40 * MB }, local(20 * MB, 6), wanted(20 * MB, 6)]]);
+
+// Real servers go last, so that trouble with one doesn't hold up the rest.
+allowed = 120_000;
+limit = {};
+if (PUBLIC.length) report('\n| Public file | zipdm | Chrome |\n| --- | --- | --- |');
+const reached = [];
+for (const url of PUBLIC) {
+  try {
+    const [z, c] = await compare([zipdm, chrome], [url]);
+    report(`| ${url} | ${z.toFixed(2)} | ${c.toFixed(2)} |`);
+    reached.push(url);
+  } catch (error) {
+    report(`| ${url} | not measured: ${error.message} | |`);
+  }
+}
+
+await sweep('Streams per file, public', [1, 4, 8, 16], streams, reached.slice(0, 1).map((url) => [url, {}, [url], []]));
 
 server.close();
