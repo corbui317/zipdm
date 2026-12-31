@@ -49,7 +49,7 @@ dd { margin: 0; }
 .buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 #add-error:empty { display: none; }
 /* Kept in place, so a screen reader hears what is put in them. */
-#found:empty, #status:empty { margin: 0; }
+#found:empty { margin: 0; }
 #checksum form { display: flex; gap: 4px; margin-bottom: 4px; }
 #checksum { margin-bottom: 12px; }
 td:nth-child(4) { white-space: normal; min-width: 9em; }
@@ -57,8 +57,14 @@ td:last-child { white-space: normal; min-width: 5em; }
 progress { width: 6em; }
 dialog { max-width: 28em; }
 dialog p { overflow-wrap: anywhere; }
-#update { margin-bottom: 16px; }
-#error:empty { display: none; }
+/* Stays at the bottom of the window; a long list of refusals scrolls inside it. */
+#messages { position: sticky; bottom: 0; max-height: 30vh; overflow-y: auto; background: Canvas; }
+#messages p { margin: 0; }
+/* One line, to cover as little of the list as it can. */
+#update:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 6px; }
+#messages p:not(:empty) { padding: 6px 0; }
+/* A row scrolled or tabbed to stays clear of the messages. */
+html { scroll-padding-bottom: 6em; }
 #error, #add-error, #sorting-error, .failed { color: #c0392b; }
 .matched { color: #1e8449; }
 /* Lighter, to stay readable on a dark background. */
