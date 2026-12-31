@@ -32,11 +32,23 @@ What the numbers do and don't cover:
 
 zipdm was at least as fast on every file measured. Two other public files (on `proof.ovh.net` and `ash-speed.hetzner.com`) could not be compared because Chrome did not finish them within two minutes.
 
-## macOS results
+## macOS results, 31 December 2026
 
-Not measured yet: GitHub had no Mac free for the comparison.
+`macos-15` (Apple Silicon), seconds.
+
+| Files | zipdm | Chrome |
+| --- | --- | --- |
+| 500 MB, no limit | 0.42 | 3.85 |
+| 50 MB, 5 MB/s per connection | 1.29 | 10.02 |
+| 50 MB, 10 MB/s line | 4.93 | 4.94 |
+| 6 × 20 MB, 5 MB/s per connection, 40 MB/s line | 2.97 | 4.26 |
+| [node-v22.11.0.tar.gz from nodejs.org](https://nodejs.org/dist/v22.11.0/node-v22.11.0.tar.gz) | 0.61 | 2.18 |
+
+zipdm was at least as fast on every file measured. Chrome did not finish the same two public files here either.
 
 ## Defaults
+
+The tables below are from Windows. macOS showed the same pattern.
 
 **8 streams per file: kept.**
 
@@ -50,7 +62,7 @@ Not measured yet: GitHub had no Mac free for the comparison.
 | --- | --- | --- | --- | --- |
 | Seconds | 1.49 | 0.86 | 0.96 | 0.95 |
 
-16 is faster only where a server limits each connection. On the real server, 4, 8 and 16 were much the same, and many servers refuse that many connections.
+16 is faster only where a server limits each connection. On the real server, 4, 8 and 16 were much the same on Windows (on macOS 1, 4 and 8 were level and 16 slower), and many servers refuse that many connections.
 
 **3 files at once: kept.**
 
